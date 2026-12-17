@@ -37,6 +37,11 @@
 
 /* :OPERegister:CONDition? bit 3: the scope is acquiring (not stopped). */
 #define OPER_COND_RUN		(1 << 3)
+/*
+ * Bit 5: the trigger is armed (pre-trigger data complete). It is latched
+ * by the Arm Event Register: :AER? or *CLS clear it.
+ */
+#define OPER_COND_WAIT_TRIG	(1 << 5)
 
 /* Retries while :WAVeform:PREamble? is not ready yet. */
 #define PREAMBLE_RETRIES	20
@@ -48,9 +53,13 @@
 /*
  * In AUTO sweep a :SINGle acquisition still waits for a real trigger
  * (verified on an MSO-X 3014A). The driver forces a trigger when none
- * arrived after this long, the way the scope's own auto trigger does.
+ * arrived this long after the scope armed, the way the scope's own auto
+ * trigger does.
  */
 #define AUTO_TRIGGER_TIMEOUT_US	(100 * 1000)
+
+/* Averaging: time spent counting acquisitions per callback. */
+#define AVG_COUNT_SLICE_US	(10 * 1000)
 
 struct keysight_model {
 	const char *name;
@@ -60,7 +69,8 @@ struct keysight_model {
 
 enum acq_state {
 	ACQ_IDLE,
-	ACQ_WAIT_STOP,	/* :SINGle sent, waiting for the scope to stop */
+	ACQ_WAIT_STOP,	/* :SINGle or :STOP sent, waiting for the scope to stop */
+	ACQ_AVERAGING,	/* :RUN sent, counting the averaged acquisitions */
 	ACQ_READ,	/* reading one enabled channel per callback */
 };
 
@@ -124,8 +134,14 @@ struct dev_context {
 	uint64_t samplerate;	/* last one sent as SR_DF_META */
 	gboolean auto_sweep;
 	gboolean word_format;	/* AVERage/HRESolution: 16-bit analog data */
+	gboolean averaging;	/* AVERage: :RUN, count, :STOP, see protocol.c */
+	uint64_t avg_count;	/* :ACQuire:COUNt */
+	uint64_t avg_done;	/* acquisitions counted so far */
 	const char *points_mode;	/* :WAVeform:POINts:MODE for this run */
-	gboolean forced;
+	gboolean armed;		/* Wait Trig seen since :SINGle */
+	int64_t armed_at;
+	gboolean triggered;	/* :TER? reported a trigger */
+	gboolean forced;	/* no trigger marker: not (surely) a real trigger */
 	/* Trigger marker at sample trigger_at (time 0 of the records). */
 	gboolean trigger_pending;
 	uint64_t trigger_at;

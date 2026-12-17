@@ -20,6 +20,7 @@
 #include <config.h>
 #include <math.h>
 #include <stdarg.h>
+#include <stdlib.h>
 #include <string.h>
 #include "protocol.h"
 
@@ -405,9 +406,31 @@ static int dev_close(struct sr_dev_inst *sdi)
 	return sr_scpi_close(sdi->conn);
 }
 
+/* Empty the error queue; entries left by others are not ours to report. */
+static int drain_errors(const struct sr_dev_inst *sdi)
+{
+	char *buf;
+	int i, n;
+
+	for (i = 0; i < 32; i++) {
+		buf = NULL;
+		if (sr_scpi_get_string(sdi->conn, ":SYSTem:ERRor?", &buf) != SR_OK)
+			return SR_ERR;
+		n = atoi(buf);
+		if (n)
+			sr_dbg("Dropped earlier device error: %s.", buf);
+		g_free(buf);
+		if (!n)
+			return SR_OK;
+	}
+
+	return SR_ERR;
+}
+
 /*
- * Send a setting and check the scope took it. The error queue is cleared
- * first, so only errors of this command count.
+ * Send a setting and check the scope took it. The error queue is emptied
+ * first, so only errors of this command count. Not with *CLS: that also
+ * clears the event registers a running acquisition polls.
  */
 static int set_checked(const struct sr_dev_inst *sdi, const char *format, ...)
 {
@@ -418,7 +441,7 @@ static int set_checked(const struct sr_dev_inst *sdi, const char *format, ...)
 	devc = sdi->priv;
 	g_mutex_lock(&devc->err_mutex);
 
-	ret = sr_scpi_send(sdi->conn, "*CLS");
+	ret = drain_errors(sdi);
 	if (ret == SR_OK) {
 		va_start(args, format);
 		ret = sr_scpi_send_variadic(sdi->conn, format, args);
@@ -894,13 +917,17 @@ static int dev_acquisition_start(const struct sr_dev_inst *sdi)
 	if (acq_type_get(sdi, &type) != SR_OK)
 		return SR_ERR;
 	devc->word_format = type == ACQ_TYPE_AVERAGE || type == ACQ_TYPE_HRES;
+	devc->averaging = type == ACQ_TYPE_AVERAGE;
 
 	/*
-	 * Per the programmer's guide the raw record needs NORMal, AVERage or
-	 * HRESolution, so PEAK uses MAXimum (on an MSO-X 3014A that still
-	 * returned the whole record, e.g. 500k min/max pairs at 1 ms/div).
+	 * PEAK has no raw record per the programmer's guide, so it uses
+	 * MAXimum (on an MSO-X 3014A that still returned the whole record,
+	 * e.g. 500k min/max pairs at 1 ms/div). An averaged acquisition has
+	 * none either (+109 "No Data For Operation" in RAW), only the screen
+	 * record.
 	 */
-	devc->points_mode = type == ACQ_TYPE_PEAK ? "MAXimum" : "RAW";
+	devc->points_mode = type == ACQ_TYPE_PEAK || devc->averaging ?
+		"MAXimum" : "RAW";
 	if (keysight_infiniivision_config_set(sdi, ":WAVeform:UNSigned ON") != SR_OK)
 		return SR_ERR;
 	if (keysight_infiniivision_config_set(sdi,
@@ -939,8 +966,8 @@ static int dev_acquisition_stop(struct sr_dev_inst *sdi)
 
 	devc = sdi->priv;
 
-	/* Cancel a :SINGle that is still waiting for its trigger. */
-	if (devc->state == ACQ_WAIT_STOP)
+	/* Cancel a :SINGle waiting for its trigger, or an averaging :RUN. */
+	if (devc->state == ACQ_WAIT_STOP || devc->state == ACQ_AVERAGING)
 		keysight_infiniivision_config_set(sdi, ":STOP");
 	devc->state = ACQ_IDLE;
 

@@ -21,7 +21,8 @@
  * Acquisition flow, one frame:
  *
  *   :SINGle  ->  poll :OPERegister:CONDition? until the Run bit clears
- *                (in AUTO sweep, :TRIGger:FORCe after 100 ms, repeated)
+ *                (in AUTO sweep, :TRIGger:FORCe once the scope has been
+ *                armed for 100 ms without a trigger, repeated)
  *            ->  record sizes: :ACQuire:POINts?, :TIMebase:RANGe?,
  *                :ACQuire:SRATe?
  *            ->  per source (enabled analog channels, then pods with an
@@ -39,6 +40,15 @@
  * display with the enabled channels. The driver always asks for exactly the
  * record size: asking for more works, but shows "Data out of range" on the
  * scope.
+ *
+ * Averaging (:ACQuire:TYPE AVERage) differs: ":SINGle does not average"
+ * (programmer's guide; it returns one acquisition, count 1), :DIGitize
+ * blocks all queries until it is done, and the count cannot be read while
+ * the scope runs. So the frame is :RUN, count the acquisitions by polling
+ * :TER? (set by each trigger, cleared by the read) up to :ACQuire:COUNt,
+ * :STOP. The count is a lower bound: acquisitions faster than the poll are
+ * missed. An averaged acquisition has no raw record, only the screen record
+ * (points mode MAXimum, 16000 points on an MSO-X 3014A).
  *
  * Measured on an MSO-X 3014A (fw 02.65 and 02.67): with pods alone they get
  * up to 500k points at up to 1 GSa/s. Together with analog channels the pod
@@ -92,14 +102,35 @@ SR_PRIV int keysight_infiniivision_check_errors(const struct sr_dev_inst *sdi)
 SR_PRIV int keysight_infiniivision_arm(const struct sr_dev_inst *sdi)
 {
 	struct dev_context *devc;
+	int n;
 
 	devc = sdi->priv;
 
-	if (keysight_infiniivision_config_set(sdi, ":SINGle") != SR_OK)
+	/* Both event registers keep the previous acquisition's state. */
+	if (sr_scpi_get_int(sdi->conn, ":TER?", &n) != SR_OK)
 		return SR_ERR;
 
-	devc->state = ACQ_WAIT_STOP;
-	devc->forced = FALSE;
+	if (devc->averaging) {
+		if (sr_scpi_get_int(sdi->conn, ":ACQuire:COUNt?", &n) != SR_OK)
+			return SR_ERR;
+		devc->avg_count = MAX(n, 1);
+		devc->avg_done = 0;
+		if (keysight_infiniivision_config_set(sdi, ":RUN") != SR_OK)
+			return SR_ERR;
+		devc->state = ACQ_AVERAGING;
+		/* The scope's own auto triggers set :TER? like real ones. */
+		devc->forced = devc->auto_sweep;
+	} else {
+		if (sr_scpi_get_int(sdi->conn, ":AER?", &n) != SR_OK)
+			return SR_ERR;
+		if (keysight_infiniivision_config_set(sdi, ":SINGle") != SR_OK)
+			return SR_ERR;
+		devc->state = ACQ_WAIT_STOP;
+		devc->forced = FALSE;
+	}
+
+	devc->armed = FALSE;
+	devc->triggered = FALSE;
 	devc->wait_start = g_get_monotonic_time();
 	devc->last_force = devc->wait_start;
 
@@ -165,15 +196,16 @@ static void finish_block_read(struct sr_scpi_dev_inst *scpi)
  * is ready (seen with pods), so it is retried briefly.
  */
 /*
- * No query reports a pod's record size. In points mode MAXimum,
+ * No query reports the size of a pod's record or of an averaged analog
+ * record. In points mode MAXimum,
  * ":WAVeform:POINts MAX" selects all points there are, and requesting that
  * many in RAW mode returns the whole record (on an MSO-X 3014A for NORMal,
  * PEAK and AVERage, 50 ns to 50 ms/div, with and without analog channels;
  * at fast timebases the value is slightly larger, which RAW mode silently
  * clamps). Unlike asking for too many points in RAW mode, this queues no
- * -222. The pod must be the waveform source.
+ * -222. The pod or channel must be the waveform source.
  */
-static int pod_record_size(const struct sr_dev_inst *sdi, const char *name,
+static int source_record_size(const struct sr_dev_inst *sdi, const char *name,
 		uint64_t *points)
 {
 	struct dev_context *devc;
@@ -226,7 +258,10 @@ static int fetch_source(const struct sr_dev_inst *sdi, const struct wav_source *
 	 * shows "Data out of range" on the scope.
 	 */
 	if (src->is_pod && !devc->pod_points[src->index] &&
-			pod_record_size(sdi, name, &devc->pod_points[src->index]) != SR_OK)
+			source_record_size(sdi, name, &devc->pod_points[src->index]) != SR_OK)
+		return SR_ERR;
+	if (!src->is_pod && !devc->analog_points &&
+			source_record_size(sdi, name, &devc->analog_points) != SR_OK)
 		return SR_ERR;
 	want = src->is_pod ? devc->pod_points[src->index] : devc->analog_points;
 	if (devc->limit_samples && devc->limit_samples < want)
@@ -276,7 +311,10 @@ static int fetch_source(const struct sr_dev_inst *sdi, const struct wav_source *
 	return SR_OK;
 }
 
-/* The first source of a frame sets its time base and sample rate. */
+/*
+ * The first source of a frame sets its time base and sample rate. The
+ * frame's packets are sent by send_frame() once all sources are read.
+ */
 static void begin_frame(const struct sr_dev_inst *sdi,
 		const struct wav_preamble *pre, uint64_t points)
 {
@@ -291,13 +329,13 @@ static void begin_frame(const struct sr_dev_inst *sdi,
 	/*
 	 * Records are timed relative to the trigger: sample i is at
 	 * (i - xref) * xinc + xorigin, so the trigger (t = 0) is at
-	 * xref - xorigin / xinc. A forced trigger is no trigger event; a
-	 * trigger outside the record (large :TIMebase:POSition) has no sample.
+	 * xref - xorigin / xinc. A forced or auto trigger is no trigger event;
+	 * a trigger outside the record (large :TIMebase:POSition) has no sample.
 	 */
 	trig = pre->xref - pre->xorigin / pre->xinc;
 	devc->trigger_pending = FALSE;
 	if (devc->forced)
-		sr_dbg("Forced trigger: no trigger marker.");
+		sr_dbg("Forced or auto trigger: no trigger marker.");
 	else if (trig < 0 || trig > (double)points)
 		sr_dbg("Trigger at sample %.1f, outside the record.", trig);
 	else {
@@ -314,7 +352,6 @@ static void begin_frame(const struct sr_dev_inst *sdi,
 		sr_session_send_meta(sdi, SR_CONF_SAMPLERATE,
 			g_variant_new_uint64(samplerate));
 	}
-	std_session_send_df_frame_begin(sdi);
 }
 
 /* Send samples [start, start + n) of an analog record. */
@@ -421,9 +458,11 @@ static int send_logic(const struct sr_dev_inst *sdi, uint16_t *samples,
 }
 
 /*
- * Send the frame's data: with a trigger marker, first every channel's
- * samples before the trigger, then the trigger, then the rest. Output
- * modules such as CSV expect one equally long packet per channel in turn.
+ * Send the frame: with a trigger marker, first every channel's samples
+ * before the trigger, then the trigger, then the rest. Output modules such
+ * as CSV expect one equally long packet per channel in turn. Frame begin
+ * and end are both sent here, so a frame that is stopped or fails while it
+ * is read leaves no open frame behind.
  */
 static int send_frame(const struct sr_dev_inst *sdi)
 {
@@ -447,7 +486,7 @@ static int send_frame(const struct sr_dev_inst *sdi)
 		}
 	}
 
-	ret = SR_OK;
+	ret = std_session_send_df_frame_begin(sdi);
 	for (part = 0; part < 2 && ret == SR_OK; part++) {
 		start = part ? at : 0;
 		len = part ? n - at : at;
@@ -471,6 +510,7 @@ static int send_frame(const struct sr_dev_inst *sdi)
 	}
 	devc->trigger_pending = FALSE;
 	g_free(logic);
+	std_session_send_df_frame_end(sdi);
 
 	return ret;
 }
@@ -478,8 +518,9 @@ static int send_frame(const struct sr_dev_inst *sdi)
 /*
  * Record sizes of the acquisition just done. Analog records span the screen
  * (:TIMebase:RANGe) at :ACQuire:SRATe, up to the memory depth
- * :ACQuire:POINts (verified on an MSO-X 3014A for all acquisition types).
- * Pod sizes are asked for again when one of these values changes.
+ * :ACQuire:POINts (verified on an MSO-X 3014A for NORMal, HRESolution and
+ * PEAK). Pod sizes, and the analog size when averaging, are asked for
+ * again when one of these values changes: 0 means not asked yet.
  */
 static int frame_setup(const struct sr_dev_inst *sdi)
 {
@@ -504,10 +545,14 @@ static int frame_setup(const struct sr_dev_inst *sdi)
 		devc->acq_points = acq_points;
 		devc->range = range;
 		devc->srate = srate;
-		devc->analog_points = MIN((uint64_t)acq_points,
-			(uint64_t)llround(range * srate));
-		if (!devc->analog_points)
-			devc->analog_points = 1;
+		if (devc->averaging) {
+			devc->analog_points = 0;
+		} else {
+			devc->analog_points = MIN((uint64_t)acq_points,
+				(uint64_t)llround(range * srate));
+			if (!devc->analog_points)
+				devc->analog_points = 1;
+		}
 		sr_dbg("Record: depth %d, %g s at %g Sa/s -> %" PRIu64
 			" analog points.", acq_points, range, srate,
 			devc->analog_points);
@@ -550,12 +595,17 @@ static int read_source(const struct sr_dev_inst *sdi, const struct wav_source *s
 	/*
 	 * PEAK data has a min/max pair per point ("first the minimum, followed
 	 * by the maximum"), and pre.points * xinc spans the record: space the
-	 * values evenly over it.
+	 * values evenly over it. Any other size is a short read:
+	 * sr_scpi_get_block() returns what it has on a timeout.
 	 */
-	if (pre.points && n != pre.points) {
-		sr_dbg("%" PRIu64 " values for %" PRIu64 " points, rescaling xinc.",
+	if (pre.points && n == 2 * pre.points) {
+		sr_dbg("%" PRIu64 " values for %" PRIu64 " points, halving xinc.",
 			n, pre.points);
-		pre.xinc *= (double)pre.points / n;
+		pre.xinc /= 2;
+	} else if (n != pre.points) {
+		sr_err("Got %" PRIu64 " values of %" PRIu64 " points.", n, pre.points);
+		g_byte_array_free(block, TRUE);
+		return SR_ERR_DATA;
 	}
 
 	if (first)
@@ -582,7 +632,7 @@ SR_PRIV int keysight_infiniivision_receive_data(int fd, int revents, void *cb_da
 	struct dev_context *devc;
 	const struct wav_source *src;
 	int64_t now;
-	int cond;
+	int cond, n;
 
 	(void)fd;
 	(void)revents;
@@ -591,6 +641,29 @@ SR_PRIV int keysight_infiniivision_receive_data(int fd, int revents, void *cb_da
 		return TRUE;
 
 	switch (devc->state) {
+	case ACQ_AVERAGING:
+		/* Several polls per callback: acquisitions can take 3 ms. */
+		now = g_get_monotonic_time();
+		do {
+			if (sr_scpi_get_int(sdi->conn, ":TER?", &n) != SR_OK) {
+				sr_err("Failed to read the trigger event register.");
+				sr_dev_acquisition_stop(sdi);
+				return TRUE;
+			}
+			if (n)
+				devc->avg_done++;
+		} while (devc->avg_done < devc->avg_count &&
+			g_get_monotonic_time() - now < AVG_COUNT_SLICE_US);
+		if (devc->avg_done < devc->avg_count)
+			return TRUE;
+		sr_dbg("Counted %" PRIu64 " averaged acquisitions.", devc->avg_done);
+		if (keysight_infiniivision_config_set(sdi, ":STOP") != SR_OK) {
+			sr_dev_acquisition_stop(sdi);
+			return TRUE;
+		}
+		devc->state = ACQ_WAIT_STOP;
+		return TRUE;
+
 	case ACQ_WAIT_STOP:
 		if (sr_scpi_get_int(sdi->conn, ":OPERegister:CONDition?", &cond) != SR_OK) {
 			sr_err("Failed to read the acquisition state.");
@@ -598,22 +671,43 @@ SR_PRIV int keysight_infiniivision_receive_data(int fd, int revents, void *cb_da
 			return TRUE;
 		}
 		if (cond & OPER_COND_RUN) {
-			/*
-			 * Repeat the force: one sent while the scope is busy
-			 * (e.g. applying a new timebase) can get lost.
-			 */
 			now = g_get_monotonic_time();
-			if (devc->auto_sweep && now - devc->last_force >=
-					AUTO_TRIGGER_TIMEOUT_US) {
-				sr_dbg("No trigger in AUTO sweep, forcing one.");
-				keysight_infiniivision_config_set(sdi, ":TRIGger:FORCe");
-				devc->forced = TRUE;
+			if ((cond & OPER_COND_WAIT_TRIG) && !devc->armed) {
+				devc->armed = TRUE;
+				devc->armed_at = now;
 				devc->last_force = now;
 			}
+			/*
+			 * Force only once the scope is armed and has seen no
+			 * trigger: a force sent earlier is not lost, it replaces
+			 * the real trigger, and one sent while the post-trigger
+			 * part is acquired would wrongly flag the frame (both
+			 * measured on an MSO-X 3014A). Repeat it: one sent while
+			 * the scope is busy (e.g. applying a new timebase) can get
+			 * lost.
+			 */
+			if (!devc->auto_sweep || devc->averaging || !devc->armed ||
+					devc->triggered || now - devc->last_force <
+					AUTO_TRIGGER_TIMEOUT_US)
+				return TRUE;
+			if (sr_scpi_get_int(sdi->conn, ":TER?", &n) != SR_OK) {
+				sr_err("Failed to read the trigger event register.");
+				sr_dev_acquisition_stop(sdi);
+				return TRUE;
+			}
+			if (n) {
+				devc->triggered = TRUE;
+				return TRUE;
+			}
+			sr_dbg("No trigger in AUTO sweep, forcing one.");
+			keysight_infiniivision_config_set(sdi, ":TRIGger:FORCe");
+			devc->forced = TRUE;
+			devc->last_force = now;
 			return TRUE;
 		}
 		sr_dbg("Acquisition done after %" PRId64 " ms%s.",
 			(g_get_monotonic_time() - devc->wait_start) / 1000,
+			devc->averaging ? " (averaged)" :
 			devc->forced ? " (forced trigger)" : "");
 		if (frame_setup(sdi) != SR_OK) {
 			sr_err("Failed to read the record size.");
@@ -645,7 +739,6 @@ SR_PRIV int keysight_infiniivision_receive_data(int fd, int revents, void *cb_da
 		}
 		keysight_infiniivision_free_frame(devc);
 
-		std_session_send_df_frame_end(sdi);
 		devc->num_frames++;
 		if (devc->limit_frames && devc->num_frames >= devc->limit_frames) {
 			sr_dev_acquisition_stop(sdi);
