@@ -162,9 +162,15 @@ static int dv1_poll(struct dev_context *devc, struct dv1_status *st)
 /*
  * Compile the session trigger into the three trigger words.
  * Per channel the hardware has: a pattern bit with a don't-care bit, a
- * falling edge bit (reg 0x83) and a rising edge bit (reg 0x84).
+ * falling edge bit (reg 0x83) and a rising edge bit (reg 0x84); both edge
+ * bits on one channel trigger on either edge.
  * No trigger means "pattern-only, every channel don't-care", which fires
  * immediately.
+ *
+ * Reg 0x85 selects the recorded channels: masked channels read 0 and never
+ * cause a record (verified on hardware), so disabled (e.g. floating) inputs
+ * do not use up the memory. The vendor software also writes its enabled
+ * channels there.
  */
 SR_PRIV int dv1_convert_trigger(const struct sr_dev_inst *sdi)
 {
@@ -173,10 +179,23 @@ SR_PRIV int dv1_convert_trigger(const struct sr_dev_inst *sdi)
 	struct sr_trigger_stage *stage;
 	struct sr_trigger_match *match;
 	const GSList *l;
-	uint32_t ones, zeros, rise, fall, bit, dontcare;
+	struct sr_channel *ch;
+	uint32_t ones, zeros, rise, fall, bit, dontcare, chmask;
 
 	devc = sdi->priv;
 	ones = zeros = rise = fall = 0;
+
+	chmask = 0;
+	for (l = sdi->channels; l; l = l->next) {
+		ch = l->data;
+		if (ch->enabled)
+			chmask |= 1UL << ch->index;
+	}
+	chmask &= DV1_CHANNEL_MASK;
+	if (!chmask) {
+		sr_err("No channels enabled.");
+		return SR_ERR_ARG;
+	}
 
 	if ((trigger = sr_session_trigger_get(sdi->session))) {
 		if (g_slist_length(trigger->stages) > 1) {
@@ -202,6 +221,10 @@ SR_PRIV int dv1_convert_trigger(const struct sr_dev_inst *sdi)
 			case SR_TRIGGER_FALLING:
 				fall |= bit;
 				break;
+			case SR_TRIGGER_EDGE:
+				rise |= bit;
+				fall |= bit;
+				break;
 			default:
 				sr_err("Unsupported trigger type %d.", match->match);
 				return SR_ERR_ARG;
@@ -210,15 +233,15 @@ SR_PRIV int dv1_convert_trigger(const struct sr_dev_inst *sdi)
 	}
 
 	dontcare = ~(ones | zeros) & DV1_CHANNEL_MASK;
-	devc->chmask = DV1_CHANNEL_MASK;
+	devc->chmask = chmask;
 	devc->trig_a = ones | (dontcare & 0x3f) << 18;
 	devc->trig_b = fall | (dontcare & 0xfc0) << 12;
 	devc->trig_c = rise | (dontcare & 0x3f000) << 6;
 	devc->pattern_only = !(rise | fall);
 
-	sr_dbg("Trigger: ones %05x zeros %05x rise %05x fall %05x -> "
-		"%06x %06x %06x%s.", ones, zeros, rise, fall, devc->trig_a,
-		devc->trig_b, devc->trig_c,
+	sr_dbg("Channels %05x, trigger: ones %05x zeros %05x rise %05x "
+		"fall %05x -> %06x %06x %06x%s.", chmask, ones, zeros, rise,
+		fall, devc->trig_a, devc->trig_b, devc->trig_c,
 		devc->pattern_only ? " pattern-only" : "");
 
 	return SR_OK;
@@ -244,6 +267,22 @@ SR_PRIV int dv1_start(struct dev_context *devc)
 
 	return dv1_ctrl(devc, DV1_CTRL_RUN | DV1_CTRL_ARM |
 		(devc->pattern_only ? DV1_CTRL_PATTERN_ONLY : 0));
+}
+
+/* Download the trigger, arm and start waiting (one frame). */
+SR_PRIV int dv1_arm(const struct sr_dev_inst *sdi)
+{
+	struct dev_context *devc;
+	int ret;
+
+	devc = sdi->priv;
+	PURGE_FTDI_BOTH(devc->ftdic);
+	if ((ret = dv1_start(devc)) != SR_OK)
+		return ret;
+	devc->acq_start = g_get_monotonic_time();
+	devc->state = DV1_ACQ_WAIT;
+
+	return SR_OK;
 }
 
 static int dv1_upload_start(struct dev_context *devc)
@@ -496,7 +535,20 @@ SR_PRIV int dv1_receive_data(int fd, int revents, void *cb_data)
 			break;
 		}
 		sr_dbg("Upload complete.");
+		if (devc->limit_frames)
+			std_session_send_df_frame_begin(sdi);
 		dv1_send_capture(sdi);
+		if (devc->limit_frames)
+			std_session_send_df_frame_end(sdi);
+		devc->num_frames++;
+		/* Repeated captures: re-arm until limit_frames or a stop. */
+		if (devc->num_frames < devc->limit_frames && !devc->stop_requested) {
+			sr_dbg("Frame %" PRIu64 " of %" PRIu64 " done, re-arming.",
+				devc->num_frames, devc->limit_frames);
+			if (dv1_arm(sdi) != SR_OK)
+				goto fail;
+			break;
+		}
 		dv1_finish(sdi);
 		break;
 	default:

@@ -34,6 +34,7 @@ static const uint32_t devopts[] = {
 	SR_CONF_SAMPLERATE | SR_CONF_GET | SR_CONF_SET | SR_CONF_LIST,
 	SR_CONF_LIMIT_SAMPLES | SR_CONF_GET | SR_CONF_SET,
 	SR_CONF_LIMIT_MSEC | SR_CONF_GET | SR_CONF_SET,
+	SR_CONF_LIMIT_FRAMES | SR_CONF_GET | SR_CONF_SET,
 	SR_CONF_CAPTURE_RATIO | SR_CONF_GET | SR_CONF_SET,
 	SR_CONF_TRIGGER_MATCH | SR_CONF_LIST,
 };
@@ -43,6 +44,7 @@ static const int32_t trigger_matches[] = {
 	SR_TRIGGER_ONE,
 	SR_TRIGGER_RISING,
 	SR_TRIGGER_FALLING,
+	SR_TRIGGER_EDGE,
 };
 
 /*
@@ -223,6 +225,9 @@ static int config_get(uint32_t key, GVariant **data,
 	case SR_CONF_LIMIT_MSEC:
 		*data = g_variant_new_uint64(devc->limit_msec);
 		break;
+	case SR_CONF_LIMIT_FRAMES:
+		*data = g_variant_new_uint64(devc->limit_frames);
+		break;
 	case SR_CONF_CAPTURE_RATIO:
 		*data = g_variant_new_uint64(devc->capture_ratio);
 		break;
@@ -256,6 +261,10 @@ static int config_set(uint32_t key, GVariant *data,
 	case SR_CONF_LIMIT_MSEC:
 		/* Max. time to wait for the trigger, then halt and upload. */
 		devc->limit_msec = g_variant_get_uint64(data);
+		break;
+	case SR_CONF_LIMIT_FRAMES:
+		/* Number of captures in a row (0 or 1: one capture). */
+		devc->limit_frames = g_variant_get_uint64(data);
 		break;
 	case SR_CONF_CAPTURE_RATIO:
 		v = g_variant_get_uint64(data);
@@ -302,13 +311,10 @@ static int dev_acquisition_start(const struct sr_dev_inst *sdi)
 	if ((ret = dv1_convert_trigger(sdi)) != SR_OK)
 		return ret;
 
-	PURGE_FTDI_BOTH(devc->ftdic);
-	if ((ret = dv1_start(devc)) != SR_OK)
-		return ret;
-
 	devc->stop_requested = FALSE;
-	devc->acq_start = g_get_monotonic_time();
-	devc->state = DV1_ACQ_WAIT;
+	devc->num_frames = 0;
+	if ((ret = dv1_arm(sdi)) != SR_OK)
+		return ret;
 
 	std_session_send_df_header(sdi);
 	sr_session_source_add(sdi->session, -1, 0, DV1_POLL_INTERVAL_MS,

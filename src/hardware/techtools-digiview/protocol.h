@@ -71,7 +71,7 @@
 #define DV1_CMD_TRIG_A		0x82	/* pattern | dontcare[5:0] << 18 */
 #define DV1_CMD_TRIG_B		0x83	/* falling | dontcare[11:6] << 18 */
 #define DV1_CMD_TRIG_C		0x84	/* rising | dontcare[17:12] << 18 */
-#define DV1_CMD_CHMASK		0x85
+#define DV1_CMD_CHMASK		0x85	/* recorded channels (others read 0) */
 
 /* Bits of the control register (cmd 0x81). */
 #define DV1_CTRL_RUN		0x01
@@ -101,6 +101,8 @@ struct dev_context {
 	uint64_t cur_samplerate;
 	uint64_t limit_samples;
 	uint64_t limit_msec;
+	uint64_t limit_frames;
+	uint64_t num_frames;
 	uint64_t capture_ratio;
 
 	uint8_t ctrl;		/* cached value of the control register */
@@ -124,6 +126,7 @@ SR_PRIV int dv1_init(struct dev_context *devc);
 SR_PRIV int dv1_abort(struct dev_context *devc);
 SR_PRIV int dv1_convert_trigger(const struct sr_dev_inst *sdi);
 SR_PRIV int dv1_start(struct dev_context *devc);
+SR_PRIV int dv1_arm(const struct sr_dev_inst *sdi);
 SR_PRIV int dv1_receive_data(int fd, int revents, void *cb_data);
 
 #endif
