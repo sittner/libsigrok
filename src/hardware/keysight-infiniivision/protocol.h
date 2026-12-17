@@ -73,6 +73,11 @@ struct keysight_model {
 	gboolean has_digital;
 };
 
+enum data_source {
+	DATA_SOURCE_LIVE,	/* acquire a new frame, then read it */
+	DATA_SOURCE_MEMORY,	/* read the acquisition the scope holds */
+};
+
 enum acq_state {
 	ACQ_IDLE,
 	ACQ_WAIT_STOP,	/* :SINGle or :STOP sent, waiting for the scope to stop */
@@ -115,6 +120,7 @@ struct dev_context {
 	/* Acquisition settings */
 	uint64_t limit_frames;
 	uint64_t limit_samples;	/* 0: all points of the record */
+	enum data_source data_source;
 
 	/* Acquisition state */
 	enum acq_state state;

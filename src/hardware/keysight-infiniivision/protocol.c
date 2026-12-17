@@ -50,6 +50,12 @@
  * missed. An averaged acquisition has no raw record, only the screen record
  * (points mode MAXimum, 16000 points on an MSO-X 3014A).
  *
+ * Data source "Memory" reads what the scope holds instead: :STOP (the
+ * record of a running scope is its last acquisition), then one frame as
+ * above. The display is left alone, so only displayed channels and pods
+ * are read. This is the way to use trigger types the driver has no keys
+ * for: set them up and acquire on the front panel, then read the result.
+ *
  * A horizontal setting changed while a frame is read (by this driver or on
  * the front panel) makes the scope re-window the stopped record: sizes no longer
  * match the preamble, or there is no data at all. Such a frame is dropped
@@ -261,6 +267,17 @@ static int fetch_source_locked(const struct sr_dev_inst *sdi,
 	if (keysight_infiniivision_config_set(sdi, ":WAVeform:FORMat %s",
 			!src->is_pod && devc->word_format ? "WORD" : "BYTE") != SR_OK)
 		return SR_ERR;
+	/*
+	 * Without data for the source (channel turned on after the
+	 * acquisition, average restarted) :WAVeform:PREamble? is not answered
+	 * at all, but this is: 0 for an analog channel.
+	 */
+	if (sr_scpi_get_int(scpi, ":WAVeform:POINts?", &i) != SR_OK)
+		return SR_ERR;
+	if (i <= 0) {
+		sr_err("%s: the scope has no data.", name);
+		return SR_ERR;
+	}
 	/*
 	 * Ask for exactly the record (or limit_samples): more is clamped but
 	 * shows "Data out of range" on the scope.
@@ -668,8 +685,14 @@ static int drop_frame(const struct sr_dev_inst *sdi)
 
 	devc = sdi->priv;
 
-	sr_info("Dropping a frame: the scope's settings changed while it was read.");
 	keysight_infiniivision_free_frame(devc);
+	if (devc->data_source == DATA_SOURCE_MEMORY) {
+		/* There is no second copy of what the scope holds. */
+		sr_err("Failed to read the scope's memory.");
+		sr_dev_acquisition_stop((struct sr_dev_inst *)sdi);
+		return TRUE;
+	}
+	sr_info("Dropping a frame: the scope's settings changed while it was read.");
 	/* Ask for all record sizes again. */
 	devc->acq_points = 0;
 	devc->analog_points = 0;
@@ -747,7 +770,9 @@ SR_PRIV int keysight_infiniivision_receive_data(int fd, int revents, void *cb_da
 			 * the scope is busy (e.g. applying a new timebase) can get
 			 * lost.
 			 */
-			if (!devc->auto_sweep || devc->averaging || !devc->armed ||
+			if (!devc->auto_sweep || devc->averaging ||
+					devc->data_source == DATA_SOURCE_MEMORY ||
+					!devc->armed ||
 					devc->triggered || now - devc->last_force <
 					AUTO_TRIGGER_TIMEOUT_US)
 				return TRUE;
@@ -809,7 +834,9 @@ SR_PRIV int keysight_infiniivision_receive_data(int fd, int revents, void *cb_da
 		keysight_infiniivision_free_frame(devc);
 
 		devc->num_frames++;
-		if (devc->limit_frames && devc->num_frames >= devc->limit_frames) {
+		if (devc->data_source == DATA_SOURCE_MEMORY ||
+				(devc->limit_frames &&
+				devc->num_frames >= devc->limit_frames)) {
 			sr_dev_acquisition_stop(sdi);
 			return TRUE;
 		}

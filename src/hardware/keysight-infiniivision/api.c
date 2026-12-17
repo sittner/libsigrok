@@ -37,6 +37,7 @@ static const uint32_t drvopts[] = {
 static const uint32_t devopts[] = {
 	SR_CONF_LIMIT_FRAMES | SR_CONF_GET | SR_CONF_SET,
 	SR_CONF_LIMIT_SAMPLES | SR_CONF_GET | SR_CONF_SET,
+	SR_CONF_DATA_SOURCE | SR_CONF_GET | SR_CONF_SET | SR_CONF_LIST,
 	SR_CONF_SAMPLERATE | SR_CONF_GET,
 	SR_CONF_TIMEBASE | SR_CONF_GET | SR_CONF_SET | SR_CONF_LIST,
 	SR_CONF_NUM_HDIV | SR_CONF_GET,
@@ -117,6 +118,12 @@ static const uint64_t vdivs[][2] = {
 	/* volts (above 5 V/div only with a probe factor) */
 	{ 1, 1 }, { 2, 1 }, { 5, 1 }, { 10, 1 }, { 20, 1 }, { 50, 1 },
 	{ 100, 1 },
+};
+
+/* Indexed by enum data_source. */
+static const char *data_sources[] = {
+	"Live",
+	"Memory",
 };
 
 static const char *coupling_options[] = {
@@ -478,6 +485,9 @@ static int config_get(uint32_t key, GVariant **data,
 		case SR_CONF_LIMIT_SAMPLES:
 			*data = g_variant_new_uint64(devc->limit_samples);
 			return SR_OK;
+		case SR_CONF_DATA_SOURCE:
+			*data = g_variant_new_string(data_sources[devc->data_source]);
+			return SR_OK;
 		case SR_CONF_NUM_HDIV:
 			*data = g_variant_new_int32(NUM_HDIV);
 			return SR_OK;
@@ -638,6 +648,11 @@ static int config_set(uint32_t key, GVariant *data,
 		case SR_CONF_LIMIT_SAMPLES:
 			devc->limit_samples = g_variant_get_uint64(data);
 			return SR_OK;
+		case SR_CONF_DATA_SOURCE:
+			if ((idx = std_str_idx(data, ARRAY_AND_SIZE(data_sources))) < 0)
+				return SR_ERR_ARG;
+			devc->data_source = idx;
+			return SR_OK;
 		case SR_CONF_TIMEBASE:
 			if ((idx = std_u64_tuple_idx(data, ARRAY_AND_SIZE(timebases))) < 0)
 				return SR_ERR_ARG;
@@ -778,6 +793,9 @@ static int config_list(uint32_t key, GVariant **data,
 	case SR_CONF_AVG_SAMPLES:
 		*data = std_gvar_array_u64(ARRAY_AND_SIZE(avg_samples));
 		return SR_OK;
+	case SR_CONF_DATA_SOURCE:
+		*data = g_variant_new_strv(ARRAY_AND_SIZE(data_sources));
+		return SR_OK;
 	case SR_CONF_LOGIC_THRESHOLD:
 		if (!cg)
 			return SR_ERR_CHANNEL_GROUP;
@@ -896,6 +914,41 @@ static int sync_display(const struct sr_dev_inst *sdi,
 	return SR_OK;
 }
 
+/*
+ * Data source "Memory": keep the sources the scope displays, without
+ * selecting the others (:WAVeform:SOURce turns a channel on).
+ */
+static int keep_displayed_sources(const struct sr_dev_inst *sdi)
+{
+	struct dev_context *devc;
+	struct wav_source *src;
+	gboolean shown;
+	char *cmd;
+	unsigned int i, n;
+	int ret;
+
+	devc = sdi->priv;
+
+	for (i = 0, n = 0; i < devc->num_sources; i++) {
+		src = &devc->sources[i];
+		cmd = g_strdup_printf(src->is_pod ? ":POD%u:DISPlay?" :
+			":CHANnel%u:DISPlay?", src->index + 1);
+		shown = FALSE;
+		ret = sr_scpi_get_bool(sdi->conn, cmd, &shown);
+		g_free(cmd);
+		if (ret != SR_OK)
+			return SR_ERR;
+		if (shown)
+			devc->sources[n++] = *src;
+		else
+			sr_warn("%s%u is not displayed on the scope, not read.",
+				src->is_pod ? "POD" : "CH", src->index + 1);
+	}
+	devc->num_sources = n;
+
+	return n ? SR_OK : SR_ERR;
+}
+
 static int dev_acquisition_start(const struct sr_dev_inst *sdi)
 {
 	struct dev_context *devc;
@@ -914,8 +967,14 @@ static int dev_acquisition_start(const struct sr_dev_inst *sdi)
 
 	keysight_infiniivision_config_set(sdi, "*CLS");
 
-	if (sync_display(sdi, pod_used) != SR_OK)
+	if (devc->data_source == DATA_SOURCE_MEMORY) {
+		if (keep_displayed_sources(sdi) != SR_OK) {
+			sr_err("None of the enabled channels is displayed on the scope.");
+			return SR_ERR;
+		}
+	} else if (sync_display(sdi, pod_used) != SR_OK) {
 		return SR_ERR;
+	}
 
 	if (acq_type_get(sdi, &type) != SR_OK)
 		return SR_ERR;
@@ -955,8 +1014,16 @@ static int dev_acquisition_start(const struct sr_dev_inst *sdi)
 	/* Re-read the record sizes, the pods' too. */
 	devc->acq_points = 0;
 
-	if (keysight_infiniivision_arm(sdi) != SR_OK)
+	if (devc->data_source == DATA_SOURCE_MEMORY) {
+		/* A running scope keeps its last acquisition. */
+		if (keysight_infiniivision_config_set(sdi, ":STOP") != SR_OK)
+			return SR_ERR;
+		devc->state = ACQ_WAIT_STOP;
+		devc->forced = FALSE;
+		devc->wait_start = g_get_monotonic_time();
+	} else if (keysight_infiniivision_arm(sdi) != SR_OK) {
 		return SR_ERR;
+	}
 
 	std_session_send_df_header(sdi);
 
