@@ -242,6 +242,7 @@ SR_PRIV int dv1_convert_trigger(const struct sr_dev_inst *sdi)
 	devc->trig_b = fall | (dontcare & 0xfc0) << 12;
 	devc->trig_c = rise | (dontcare & 0x3f000) << 6;
 	devc->pattern_only = !(rise | fall);
+	devc->trigger_set = (ones | zeros | rise | fall) != 0;
 
 	sr_dbg("Channels %05x, trigger: ones %05x zeros %05x rise %05x "
 		"fall %05x -> %06x %06x %06x%s.", chmask, ones, zeros, rise,
@@ -351,6 +352,14 @@ static uint64_t tick_to_sample(uint64_t dt, uint64_t rate)
  * configured samplerate; at 100 MHz this is lossless, below that, pulses
  * shorter than one sample period disappear.
  *
+ * As long as the ring has not wrapped, the first record is not a sample:
+ * it always reads 0x00004, whatever the inputs and the channel mask are, and
+ * the first real record follows a constant 0.67 ms later (seen on hardware).
+ * It is skipped.
+ *
+ * Without trigger terms the hardware "triggers" when it gets armed, shortly
+ * after the recording started. This is not reported as a trigger.
+ *
  * Returns FALSE if there is nothing to send.
  */
 static gboolean dv1_send_prepare(const struct sr_dev_inst *sdi)
@@ -359,7 +368,7 @@ static gboolean dv1_send_prepare(const struct sr_dev_inst *sdi)
 	struct dv1_status *st;
 	struct dv1_send *sn;
 	const uint8_t *r;
-	uint32_t count, delta, i, k, trig_idx, t;
+	uint32_t count, delta, skip, i, k, trig_idx, t;
 	uint64_t wraps, t0, rate, limit, pre;
 
 	devc = sdi->priv;
@@ -374,6 +383,12 @@ static gboolean dv1_send_prepare(const struct sr_dev_inst *sdi)
 		return FALSE;
 	}
 	delta = (st->addr - st->wr) & DV1_ADDR_MASK;
+	skip = (delta == 0) ? 1 : 0;
+	if (count <= skip) {
+		sr_warn("No data captured.");
+		return FALSE;
+	}
+	count -= skip;
 
 	/* Ring rotation and timestamp unwrap, times relative to the first record. */
 	sn->count = count;
@@ -382,7 +397,7 @@ static gboolean dv1_send_prepare(const struct sr_dev_inst *sdi)
 	wraps = 0;
 	t0 = 0;
 	for (i = 0; i < count; i++) {
-		k = (i + delta) & DV1_ADDR_MASK;
+		k = (i + skip + delta) & DV1_ADDR_MASK;
 		r = devc->raw + k * DV1_RECORD_SIZE;
 		t = ((((r[2] & 3) << 16) | (r[1] << 8) | r[0]) - DV1_TIME_OFFSET)
 			& DV1_CHANNEL_MASK;
@@ -394,11 +409,12 @@ static gboolean dv1_send_prepare(const struct sr_dev_inst *sdi)
 		sn->ticks[i] = ((wraps << DV1_ROLLOVER_BITS) | t) - t0;
 	}
 
-	sn->have_trigger = st->triggered;
+	sn->have_trigger = st->triggered && devc->trigger_set;
 	trig_idx = 0;
 	if (sn->have_trigger) {
 		trig_idx = (st->trig + (devc->pattern_only ? 0 : 1) - delta)
 			& DV1_ADDR_MASK;
+		trig_idx = trig_idx > skip ? trig_idx - skip : 0;
 		if (trig_idx >= count)
 			trig_idx = count - 1;
 	}
@@ -425,8 +441,8 @@ static gboolean dv1_send_prepare(const struct sr_dev_inst *sdi)
 				"limit or a lower samplerate).", sn->total, limit);
 	}
 	sn->pos = sn->start;
-	sr_dbg("%u records, delta %u, trigger record %d, %" PRIu64
-		" samples, window %" PRIu64 "..%" PRIu64 ".", count, delta,
+	sr_dbg("%u records, delta %u, skipped %u, trigger record %d, %" PRIu64
+		" samples, window %" PRIu64 "..%" PRIu64 ".", count, delta, skip,
 		sn->have_trigger ? (int)trig_idx : -1, sn->total, sn->start,
 		sn->end);
 

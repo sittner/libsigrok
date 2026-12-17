@@ -132,6 +132,7 @@ struct dev_context {
 	/* Compiled trigger. */
 	uint32_t trig_a, trig_b, trig_c, chmask;
 	gboolean pattern_only;
+	gboolean trigger_set;	/* the session has trigger terms */
 
 	enum dv1_acq_state state;
 	gboolean stop_requested;
