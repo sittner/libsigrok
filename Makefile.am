@@ -717,6 +717,12 @@ src_libdrivers_la_SOURCES += \
 	src/hardware/sysclk-sla5032/protocol.c \
 	src/hardware/sysclk-sla5032/api.c
 endif
+if HW_TECHTOOLS_DIGIVIEW
+src_libdrivers_la_SOURCES += \
+	src/hardware/techtools-digiview/protocol.h \
+	src/hardware/techtools-digiview/protocol.c \
+	src/hardware/techtools-digiview/api.c
+endif
 if HW_TELEINFO
 src_libdrivers_la_SOURCES += \
 	src/hardware/teleinfo/protocol.h \
