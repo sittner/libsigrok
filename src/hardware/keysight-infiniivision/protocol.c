@@ -50,6 +50,13 @@
  * missed. An averaged acquisition has no raw record, only the screen record
  * (points mode MAXimum, 16000 points on an MSO-X 3014A).
  *
+ * A horizontal setting changed while a frame is read (by this driver or on
+ * the front panel) makes the scope re-window the stopped record: sizes no longer
+ * match the preamble, or there is no data at all. Such a frame is dropped
+ * and the scope armed again; only MAX_BAD_FRAMES failures in a row end the
+ * acquisition. Any change during averaging restarts the scope's average, so
+ * the count restarts too.
+ *
  * Measured on an MSO-X 3014A (fw 02.65 and 02.67): with pods alone they get
  * up to 500k points at up to 1 GSa/s. Together with analog channels the pod
  * record is capped at 125k points, so on slow timebases it is 4x-8x coarser
@@ -229,8 +236,9 @@ static int source_record_size(const struct sr_dev_inst *sdi, const char *name,
 	return SR_OK;
 }
 
-static int fetch_source(const struct sr_dev_inst *sdi, const struct wav_source *src,
-		struct wav_preamble *pre, GByteArray **block)
+static int fetch_source_locked(const struct sr_dev_inst *sdi,
+		const struct wav_source *src, struct wav_preamble *pre,
+		GByteArray **block)
 {
 	struct dev_context *devc;
 	struct sr_scpi_dev_inst *scpi;
@@ -291,12 +299,9 @@ static int fetch_source(const struct sr_dev_inst *sdi, const struct wav_source *
 
 	t = g_get_monotonic_time();
 	*block = NULL;
-	/* Keep checked sets from other threads out until the message is read. */
-	g_mutex_lock(&devc->err_mutex);
 	ret = sr_scpi_get_block(scpi, ":WAVeform:DATA?", block);
 	if (ret == SR_OK)
 		finish_block_read(scpi);
-	g_mutex_unlock(&devc->err_mutex);
 	if (ret != SR_OK) {
 		if (*block)
 			g_byte_array_free(*block, TRUE);
@@ -309,6 +314,28 @@ static int fetch_source(const struct sr_dev_inst *sdi, const struct wav_source *
 		(g_get_monotonic_time() - t) / 1000);
 
 	return SR_OK;
+}
+
+/*
+ * Checked sets from other threads stay out while a source is read: one
+ * landing between the size, the preamble and the data would change the
+ * record in between (after a change during averaging the preamble query
+ * is not even answered), and the block's last byte must be read before the
+ * next command.
+ */
+static int fetch_source(const struct sr_dev_inst *sdi, const struct wav_source *src,
+		struct wav_preamble *pre, GByteArray **block)
+{
+	struct dev_context *devc;
+	int ret;
+
+	devc = sdi->priv;
+
+	g_mutex_lock(&devc->err_mutex);
+	ret = fetch_source_locked(sdi, src, pre, block);
+	g_mutex_unlock(&devc->err_mutex);
+
+	return ret;
 }
 
 /*
@@ -538,8 +565,14 @@ static int frame_setup(const struct sr_dev_inst *sdi)
 			sr_scpi_get_double(scpi, ":ACQuire:SRATe?", &srate) != SR_OK)
 		return SR_ERR;
 
-	if ((uint64_t)acq_points != devc->acq_points || range != devc->range ||
-			srate != devc->srate) {
+	/*
+	 * When averaging, ask for the sizes every frame: a setting changed
+	 * during the run restarts the average, and a :STOP before its first
+	 * acquisition leaves no data. :WAVeform:POINts? then answers 0, while
+	 * :WAVeform:PREamble? would not answer at all (+109).
+	 */
+	if (devc->averaging || (uint64_t)acq_points != devc->acq_points ||
+			range != devc->range || srate != devc->srate) {
 		for (p = 0; p < NUM_PODS; p++)
 			devc->pod_points[p] = 0;
 		devc->acq_points = acq_points;
@@ -595,8 +628,9 @@ static int read_source(const struct sr_dev_inst *sdi, const struct wav_source *s
 	/*
 	 * PEAK data has a min/max pair per point ("first the minimum, followed
 	 * by the maximum"), and pre.points * xinc spans the record: space the
-	 * values evenly over it. Any other size is a short read:
-	 * sr_scpi_get_block() returns what it has on a timeout.
+	 * values evenly over it. Any other size is a short read
+	 * (sr_scpi_get_block() returns what it has on a timeout) or a record
+	 * that changed between preamble and data.
 	 */
 	if (pre.points && n == 2 * pre.points) {
 		sr_dbg("%" PRIu64 " values for %" PRIu64 " points, halving xinc.",
@@ -626,6 +660,29 @@ static int read_source(const struct sr_dev_inst *sdi, const struct wav_source *s
 	return SR_OK;
 }
 
+/* Give up a frame whose sources may not fit together and acquire anew. */
+static int drop_frame(const struct sr_dev_inst *sdi)
+{
+	struct dev_context *devc;
+	unsigned int p;
+
+	devc = sdi->priv;
+
+	sr_info("Dropping a frame: the scope's settings changed while it was read.");
+	keysight_infiniivision_free_frame(devc);
+	/* Ask for all record sizes again. */
+	devc->acq_points = 0;
+	devc->analog_points = 0;
+	for (p = 0; p < NUM_PODS; p++)
+		devc->pod_points[p] = 0;
+	/* A failed query can leave an error behind. */
+	keysight_infiniivision_config_set(sdi, "*CLS");
+	if (keysight_infiniivision_arm(sdi) != SR_OK)
+		sr_dev_acquisition_stop((struct sr_dev_inst *)sdi);
+
+	return TRUE;
+}
+
 SR_PRIV int keysight_infiniivision_receive_data(int fd, int revents, void *cb_data)
 {
 	struct sr_dev_inst *sdi;
@@ -642,6 +699,10 @@ SR_PRIV int keysight_infiniivision_receive_data(int fd, int revents, void *cb_da
 
 	switch (devc->state) {
 	case ACQ_AVERAGING:
+		if (g_atomic_int_and(&devc->settings_changed, 0)) {
+			sr_dbg("Setting changed, restarting the average count.");
+			devc->avg_done = 0;
+		}
 		/* Several polls per callback: acquisitions can take 3 ms. */
 		now = g_get_monotonic_time();
 		do {
@@ -709,6 +770,7 @@ SR_PRIV int keysight_infiniivision_receive_data(int fd, int revents, void *cb_da
 			(g_get_monotonic_time() - devc->wait_start) / 1000,
 			devc->averaging ? " (averaged)" :
 			devc->forced ? " (forced trigger)" : "");
+		g_atomic_int_set(&devc->settings_changed, 0);
 		if (frame_setup(sdi) != SR_OK) {
 			sr_err("Failed to read the record size.");
 			sr_dev_acquisition_stop(sdi);
@@ -726,11 +788,18 @@ SR_PRIV int keysight_infiniivision_receive_data(int fd, int revents, void *cb_da
 				sr_err("Failed to read POD%u.", src->index + 1);
 			else
 				sr_err("Failed to read CH%u.", src->index + 1);
-			sr_dev_acquisition_stop(sdi);
-			return TRUE;
+			if (++devc->bad_frames >= MAX_BAD_FRAMES) {
+				sr_dev_acquisition_stop(sdi);
+				return TRUE;
+			}
+			return drop_frame(sdi);
 		}
 		if (++devc->cur_source < devc->num_sources)
 			return TRUE;
+
+		devc->bad_frames = 0;
+		if (g_atomic_int_get(&devc->settings_changed) & HORIZ_CHANGED)
+			return drop_frame(sdi);
 
 		if (send_frame(sdi) != SR_OK) {
 			sr_err("Failed to send the frame's data.");

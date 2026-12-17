@@ -47,6 +47,12 @@
 #define PREAMBLE_RETRIES	20
 #define PREAMBLE_RETRY_US	(10 * 1000)
 
+/* Frames that may fail to read in a row before the acquisition ends. */
+#define MAX_BAD_FRAMES		3
+
+#define SETTING_CHANGED		1
+#define HORIZ_CHANGED		2
+
 /* Poll interval of the receive callback, in ms. */
 #define POLL_INTERVAL_MS	20
 
@@ -131,6 +137,13 @@ struct dev_context {
 	GByteArray *analog_data[MAX_ANALOG_CHANNELS];
 	struct wav_preamble analog_pre[MAX_ANALOG_CHANNELS];
 	uint64_t num_frames;
+	/*
+	 * Set (atomically) by the settings sent to the scope: SETTING_CHANGED
+	 * restarts the scope's average, HORIZ_CHANGED also makes the scope
+	 * re-window a stopped record, so its sources no longer fit together.
+	 */
+	gint settings_changed;
+	unsigned int bad_frames;	/* consecutive frames that failed to read */
 	uint64_t samplerate;	/* last one sent as SR_DF_META */
 	gboolean auto_sweep;
 	gboolean word_format;	/* AVERage/HRESolution: 16-bit analog data */

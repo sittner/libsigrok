@@ -449,6 +449,7 @@ static int set_checked(const struct sr_dev_inst *sdi, const char *format, ...)
 	}
 	if (ret == SR_OK)
 		ret = keysight_infiniivision_check_errors(sdi);
+	g_atomic_int_or(&devc->settings_changed, SETTING_CHANGED);
 
 	g_mutex_unlock(&devc->err_mutex);
 
@@ -642,6 +643,7 @@ static int config_set(uint32_t key, GVariant *data,
 				return SR_ERR_ARG;
 			g_ascii_formatd(buf, sizeof(buf), "%.6g",
 				(double)timebases[idx][0] / timebases[idx][1]);
+			g_atomic_int_or(&devc->settings_changed, HORIZ_CHANGED);
 			return set_checked(sdi, ":TIMebase:SCALe %s", buf);
 		case SR_CONF_TRIGGER_SOURCE:
 			idx = trigger_source_idx(devc, g_variant_get_string(data, NULL), 0);
@@ -673,6 +675,7 @@ static int config_set(uint32_t key, GVariant *data,
 			if (timebase_ref(sdi, &ref, &range) != SR_OK)
 				return SR_ERR;
 			g_ascii_formatd(buf, sizeof(buf), "%.6g", (ref - d) * range);
+			g_atomic_int_or(&devc->settings_changed, HORIZ_CHANGED);
 			return set_checked(sdi, ":TIMebase:POSition %s", buf);
 		case SR_CONF_AVERAGING:
 		case SR_CONF_HIGH_RESOLUTION:
@@ -947,6 +950,7 @@ static int dev_acquisition_start(const struct sr_dev_inst *sdi)
 		return SR_ERR;
 
 	devc->num_frames = 0;
+	devc->bad_frames = 0;
 	devc->samplerate = 0;
 	/* Re-read the record sizes, the pods' too. */
 	devc->acq_points = 0;
