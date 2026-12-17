@@ -53,10 +53,13 @@
 #define DV1_TICK_RATE		SR_MHZ(100)
 #define DV1_TIME_OFFSET		7
 #define DV1_ROLLOVER_BITS	18
-#define DV1_UNITSIZE		4
+#define DV1_UNITSIZE		3
 
 #define DV1_IO_TIMEOUT_MS	500
 #define DV1_LATENCY_MS		5
+/* The session callback runs every DV1_TICK_MS and works for up to DV1_SLICE_MS. */
+#define DV1_TICK_MS		10
+#define DV1_SLICE_MS		40
 #define DV1_POLL_INTERVAL_MS	50
 #define DV1_UPLOAD_TIMEOUT_MS	3000
 /* Default cap on the expansion into samples when no sample limit is set. */
@@ -84,6 +87,7 @@ enum dv1_acq_state {
 	DV1_ACQ_IDLE,
 	DV1_ACQ_WAIT,		/* armed, polling the status */
 	DV1_ACQ_UPLOAD,		/* reading the sample memory */
+	DV1_ACQ_SEND,		/* expanding the records into samples */
 	DV1_ACQ_FINISHED,	/* data sent (or error), waiting for cleanup */
 };
 
@@ -93,6 +97,24 @@ struct dv1_status {
 	uint32_t addr;		/* ring write pointer (cmd 0x03) */
 	gboolean triggered;
 	gboolean done;
+};
+
+/* State of the expansion of one capture into samples (DV1_ACQ_SEND). */
+struct dv1_send {
+	uint64_t *ticks;	/* unwrapped timestamp of each record */
+	uint32_t *values;
+	uint32_t count;		/* number of records */
+	uint32_t idx;		/* current record */
+	uint64_t pos;		/* next sample to send */
+	uint64_t start, end;	/* sample window to send */
+	uint64_t total;
+	uint64_t trig_s;	/* trigger sample */
+	uint64_t merged;
+	gboolean have_trigger;
+	gboolean trigger_sent;
+	gboolean abort;		/* stop requested while sending */
+	uint8_t *buf;
+	size_t fill;		/* samples in buf */
 };
 
 struct dev_context {
@@ -118,6 +140,9 @@ struct dev_context {
 	size_t raw_len;
 	gint64 upload_deadline;
 	gint64 acq_start;
+	gint64 next_poll;
+	struct dv1_send send;
+	gboolean in_frame;
 };
 
 SR_PRIV int dv1_cmd(struct dev_context *devc, uint8_t cmd, uint32_t value,
@@ -127,6 +152,7 @@ SR_PRIV int dv1_abort(struct dev_context *devc);
 SR_PRIV int dv1_convert_trigger(const struct sr_dev_inst *sdi);
 SR_PRIV int dv1_start(struct dev_context *devc);
 SR_PRIV int dv1_arm(const struct sr_dev_inst *sdi);
+SR_PRIV void dv1_send_free(struct dev_context *devc);
 SR_PRIV int dv1_receive_data(int fd, int revents, void *cb_data);
 
 #endif
