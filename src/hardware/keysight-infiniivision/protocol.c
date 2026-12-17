@@ -1,0 +1,662 @@
+/*
+ * This file is part of the libsigrok project.
+ *
+ * Copyright (C) 2026 Sascha Ittner <sascha.ittner@modusoft.de>
+ *
+ * This program is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU General Public License as published by
+ * the Free Software Foundation, either version 3 of the License, or
+ * (at your option) any later version.
+ *
+ * This program is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+ * GNU General Public License for more details.
+ *
+ * You should have received a copy of the GNU General Public License
+ * along with this program.  If not, see <http://www.gnu.org/licenses/>.
+ */
+
+/*
+ * Acquisition flow, one frame:
+ *
+ *   :SINGle  ->  poll :OPERegister:CONDition? until the Run bit clears
+ *                (in AUTO sweep, :TRIGger:FORCe after 100 ms, repeated)
+ *            ->  record sizes: :ACQuire:POINts?, :TIMebase:RANGe?,
+ *                :ACQuire:SRATe?
+ *            ->  per source (enabled analog channels, then pods with an
+ *                enabled channel): :WAVeform:SOURce, :WAVeform:FORMat,
+ *                :WAVeform:POINts, :WAVeform:PREamble?, :WAVeform:DATA?
+ *                (one IEEE 488.2 block)
+ *            ->  send the frame: all channels up to the trigger,
+ *                SR_DF_TRIGGER, the rest (no marker for forced frames)
+ *
+ * :WAVeform:UNSigned ON, :WAVeform:BYTeorder LSBFirst and
+ * :WAVeform:POINts:MODE (RAW, or MAXimum for peak detection) are set once
+ * per acquisition. Analog data is BYTE, or WORD when averaging or in high
+ * resolution mode. Only displayed channels and pods can be read (+109 "No
+ * Data For Operation" otherwise), so dev_acquisition_start() syncs the
+ * display with the enabled channels. The driver always asks for exactly the
+ * record size: asking for more works, but shows "Data out of range" on the
+ * scope.
+ *
+ * Measured on an MSO-X 3014A (fw 02.65 and 02.67): with pods alone they get
+ * up to 500k points at up to 1 GSa/s. Together with analog channels the pod
+ * record is capped at 125k points, so on slow timebases it is 4x-8x coarser
+ * than analog. Pods are then mapped onto the analog time base.
+ */
+
+#include <config.h>
+#include <math.h>
+#include <stdarg.h>
+#include <stdlib.h>
+#include <string.h>
+#include "protocol.h"
+
+SR_PRIV int keysight_infiniivision_config_set(const struct sr_dev_inst *sdi,
+		const char *format, ...)
+{
+	va_list args;
+	int ret;
+
+	va_start(args, format);
+	ret = sr_scpi_send_variadic(sdi->conn, format, args);
+	va_end(args);
+
+	return ret;
+}
+
+/* Drain the error queue; log every entry. SR_ERR if there was one. */
+SR_PRIV int keysight_infiniivision_check_errors(const struct sr_dev_inst *sdi)
+{
+	char *buf;
+	int i, ret;
+
+	ret = SR_OK;
+	for (i = 0; i < 16; i++) {
+		buf = NULL;
+		if (sr_scpi_get_string(sdi->conn, ":SYSTem:ERRor?", &buf) != SR_OK)
+			return SR_ERR;
+		if (atoi(buf) == 0) {
+			g_free(buf);
+			break;
+		}
+		sr_err("Device error: %s.", buf);
+		g_free(buf);
+		ret = SR_ERR;
+	}
+
+	return ret;
+}
+
+SR_PRIV int keysight_infiniivision_arm(const struct sr_dev_inst *sdi)
+{
+	struct dev_context *devc;
+
+	devc = sdi->priv;
+
+	if (keysight_infiniivision_config_set(sdi, ":SINGle") != SR_OK)
+		return SR_ERR;
+
+	devc->state = ACQ_WAIT_STOP;
+	devc->forced = FALSE;
+	devc->wait_start = g_get_monotonic_time();
+	devc->last_force = devc->wait_start;
+
+	return SR_OK;
+}
+
+static int parse_preamble(const char *s, struct wav_preamble *pre)
+{
+	gchar **f;
+
+	f = g_strsplit(s, ",", 0);
+	if (g_strv_length(f) != 10) {
+		g_strfreev(f);
+		return SR_ERR_DATA;
+	}
+
+	pre->format = atoi(f[0]);
+	pre->type = atoi(f[1]);
+	pre->points = g_ascii_strtoull(f[2], NULL, 10);
+	pre->count = atoi(f[3]);
+	pre->xinc = g_ascii_strtod(f[4], NULL);
+	pre->xorigin = g_ascii_strtod(f[5], NULL);
+	pre->xref = g_ascii_strtod(f[6], NULL);
+	pre->yinc = g_ascii_strtod(f[7], NULL);
+	pre->yorigin = g_ascii_strtod(f[8], NULL);
+	pre->yref = g_ascii_strtod(f[9], NULL);
+	g_strfreev(f);
+
+	/* Format 0 = BYTE, 1 = WORD. */
+	if (pre->format > 1 || pre->xinc <= 0) {
+		sr_err("Unusable waveform preamble '%s'.", s);
+		return SR_ERR;
+	}
+
+	return SR_OK;
+}
+
+/*
+ * sr_scpi_get_block() stops after the announced data bytes. When the
+ * block's closing newline comes in a later USBTMC transfer (large blocks),
+ * it stays queued and the next command makes the scope log -410 "Query
+ * INTERRUPTED". Read the rest of the message.
+ */
+static void finish_block_read(struct sr_scpi_dev_inst *scpi)
+{
+	char buf[16];
+	int64_t deadline;
+	int len;
+
+	deadline = g_get_monotonic_time() + 1000 * 1000;
+	while (!sr_scpi_read_complete(scpi) && g_get_monotonic_time() < deadline) {
+		len = sr_scpi_read_data(scpi, buf, sizeof(buf));
+		if (len < 0)
+			break;
+		if (len > 0)
+			sr_spew("Dropped %d trailing byte(s) of a block.", len);
+	}
+}
+
+/*
+ * Select a source and fetch its preamble and data block. Right after an
+ * acquisition, :WAVeform:PREamble? may answer a bare "+0" before the record
+ * is ready (seen with pods), so it is retried briefly.
+ */
+/*
+ * No query reports a pod's record size. In points mode MAXimum,
+ * ":WAVeform:POINts MAX" selects all points there are, and requesting that
+ * many in RAW mode returns the whole record (on an MSO-X 3014A for NORMal,
+ * PEAK and AVERage, 50 ns to 50 ms/div, with and without analog channels;
+ * at fast timebases the value is slightly larger, which RAW mode silently
+ * clamps). Unlike asking for too many points in RAW mode, this queues no
+ * -222. The pod must be the waveform source.
+ */
+static int pod_record_size(const struct sr_dev_inst *sdi, const char *name,
+		uint64_t *points)
+{
+	struct dev_context *devc;
+	int n, ret;
+
+	devc = sdi->priv;
+
+	ret = keysight_infiniivision_config_set(sdi, ":WAVeform:POINts:MODE MAXimum");
+	if (ret == SR_OK)
+		ret = keysight_infiniivision_config_set(sdi, ":WAVeform:POINts MAX");
+	if (ret == SR_OK)
+		ret = sr_scpi_get_int(sdi->conn, ":WAVeform:POINts?", &n);
+	if (keysight_infiniivision_config_set(sdi, ":WAVeform:POINts:MODE %s",
+			devc->points_mode) != SR_OK || ret != SR_OK || n <= 0) {
+		sr_err("%s: failed to read the record size.", name);
+		return SR_ERR;
+	}
+	sr_dbg("%s: record size %d.", name, n);
+	*points = n;
+
+	return SR_OK;
+}
+
+static int fetch_source(const struct sr_dev_inst *sdi, const struct wav_source *src,
+		struct wav_preamble *pre, GByteArray **block)
+{
+	struct dev_context *devc;
+	struct sr_scpi_dev_inst *scpi;
+	char name[8], *buf;
+	uint64_t want;
+	int64_t t;
+	int i, ret;
+
+	devc = sdi->priv;
+	scpi = sdi->conn;
+
+	if (src->is_pod)
+		g_snprintf(name, sizeof(name), "POD%u", src->index + 1);
+	else
+		g_snprintf(name, sizeof(name), "CHAN%u", src->index + 1);
+
+	if (keysight_infiniivision_config_set(sdi, ":WAVeform:SOURce %s", name) != SR_OK)
+		return SR_ERR;
+	/* Pods are 8 bits; averaged and high-res analog data has more. */
+	if (keysight_infiniivision_config_set(sdi, ":WAVeform:FORMat %s",
+			!src->is_pod && devc->word_format ? "WORD" : "BYTE") != SR_OK)
+		return SR_ERR;
+	/*
+	 * Ask for exactly the record (or limit_samples): more is clamped but
+	 * shows "Data out of range" on the scope.
+	 */
+	if (src->is_pod && !devc->pod_points[src->index] &&
+			pod_record_size(sdi, name, &devc->pod_points[src->index]) != SR_OK)
+		return SR_ERR;
+	want = src->is_pod ? devc->pod_points[src->index] : devc->analog_points;
+	if (devc->limit_samples && devc->limit_samples < want)
+		want = devc->limit_samples;
+	ret = keysight_infiniivision_config_set(sdi, ":WAVeform:POINts %" PRIu64, want);
+	if (ret != SR_OK)
+		return SR_ERR;
+
+	for (i = 0; ; i++) {
+		buf = NULL;
+		if (sr_scpi_get_string(scpi, ":WAVeform:PREamble?", &buf) != SR_OK)
+			return SR_ERR;
+		ret = parse_preamble(buf, pre);
+		/* Only an incomplete reply (SR_ERR_DATA) is worth a retry. */
+		if (ret != SR_ERR_DATA || i >= PREAMBLE_RETRIES) {
+			if (ret != SR_OK)
+				sr_err("%s: unexpected waveform preamble '%s'.", name, buf);
+			g_free(buf);
+			break;
+		}
+		sr_dbg("%s: preamble '%s' not ready, retrying.", name, buf);
+		g_free(buf);
+		g_usleep(PREAMBLE_RETRY_US);
+	}
+	if (ret != SR_OK)
+		return ret;
+
+	t = g_get_monotonic_time();
+	*block = NULL;
+	/* Keep checked sets from other threads out until the message is read. */
+	g_mutex_lock(&devc->err_mutex);
+	ret = sr_scpi_get_block(scpi, ":WAVeform:DATA?", block);
+	if (ret == SR_OK)
+		finish_block_read(scpi);
+	g_mutex_unlock(&devc->err_mutex);
+	if (ret != SR_OK) {
+		if (*block)
+			g_byte_array_free(*block, TRUE);
+		*block = NULL;
+		return SR_ERR;
+	}
+	sr_dbg("%s: %" PRIu64 " points (type %d, %s), xinc %g, xorigin %g, "
+		"read in %" PRId64 " ms.", name, pre->points, pre->type,
+		pre->format ? "WORD" : "BYTE", pre->xinc, pre->xorigin,
+		(g_get_monotonic_time() - t) / 1000);
+
+	return SR_OK;
+}
+
+/* The first source of a frame sets its time base and sample rate. */
+static void begin_frame(const struct sr_dev_inst *sdi,
+		const struct wav_preamble *pre, uint64_t points)
+{
+	struct dev_context *devc;
+	uint64_t samplerate;
+	double trig;
+
+	devc = sdi->priv;
+	devc->ref = *pre;
+	devc->ref_points = points;
+
+	/*
+	 * Records are timed relative to the trigger: sample i is at
+	 * (i - xref) * xinc + xorigin, so the trigger (t = 0) is at
+	 * xref - xorigin / xinc. A forced trigger is no trigger event; a
+	 * trigger outside the record (large :TIMebase:POSition) has no sample.
+	 */
+	trig = pre->xref - pre->xorigin / pre->xinc;
+	devc->trigger_pending = FALSE;
+	if (devc->forced)
+		sr_dbg("Forced trigger: no trigger marker.");
+	else if (trig < 0 || trig > (double)points)
+		sr_dbg("Trigger at sample %.1f, outside the record.", trig);
+	else {
+		devc->trigger_at = MIN((uint64_t)llround(trig), points);
+		devc->trigger_pending = TRUE;
+		sr_dbg("Trigger at sample %" PRIu64 " of %" PRIu64 ".",
+			devc->trigger_at, points);
+	}
+
+	/* :WAVeform:POINts decimates, so the rate can differ per frame. */
+	samplerate = llround(1.0 / pre->xinc);
+	if (samplerate != devc->samplerate) {
+		devc->samplerate = samplerate;
+		sr_session_send_meta(sdi, SR_CONF_SAMPLERATE,
+			g_variant_new_uint64(samplerate));
+	}
+	std_session_send_df_frame_begin(sdi);
+}
+
+/* Send samples [start, start + n) of an analog record. */
+static int send_analog(const struct sr_dev_inst *sdi, struct sr_channel *ch,
+		const struct wav_preamble *pre, const GByteArray *block,
+		gboolean word, uint64_t start, uint64_t n)
+{
+	struct sr_datafeed_packet packet;
+	struct sr_datafeed_analog analog;
+	struct sr_analog_encoding encoding;
+	struct sr_analog_meaning meaning;
+	struct sr_analog_spec spec;
+	float *samples;
+	uint64_t i;
+	unsigned int raw;
+	int digits, ret;
+
+	/* WORD data is unsigned, LSB first (:WAVeform:BYTeorder LSBFirst). */
+	samples = g_malloc(n * sizeof(float));
+	for (i = 0; i < n; i++) {
+		raw = word ? RL16(block->data + 2 * (start + i)) :
+			block->data[start + i];
+		samples[i] = (raw - pre->yref) * pre->yinc + pre->yorigin;
+	}
+
+	digits = pre->yinc > 0 ? (int)ceil(-log10(pre->yinc)) : 0;
+	if (digits < 0)
+		digits = 0;
+	sr_analog_init(&analog, &encoding, &meaning, &spec, digits);
+	analog.data = samples;
+	analog.num_samples = n;
+	meaning.mq = SR_MQ_VOLTAGE;
+	meaning.unit = SR_UNIT_VOLT;
+	meaning.mqflags = 0;
+	meaning.channels = g_slist_append(NULL, ch);
+	packet.type = SR_DF_ANALOG;
+	packet.payload = &analog;
+	ret = sr_session_send(sdi, &packet);
+
+	g_slist_free(meaning.channels);
+	g_free(samples);
+
+	return ret;
+}
+
+/*
+ * Merge the pod records into 16-bit logic samples on the frame's time base.
+ * With analog channels in the frame the pods usually have a lower rate
+ * (the scope shares its memory), so each logic sample takes the pod sample
+ * at the same time: pod samples repeat. Mapping by time also absorbs the
+ * small difference in :WAVeform:XORigin between analog and pod records.
+ */
+static uint16_t *build_logic(const struct sr_dev_inst *sdi)
+{
+	struct dev_context *devc;
+	const struct wav_preamble *ref, *pp;
+	const GByteArray *pd;
+	uint16_t *samples;
+	uint64_t i, n;
+	int64_t j;
+	unsigned int p;
+	double t;
+
+	devc = sdi->priv;
+	ref = &devc->ref;
+	n = devc->ref_points;
+
+	samples = g_malloc0(n * sizeof(uint16_t));
+	for (p = 0; p < NUM_PODS; p++) {
+		if (!(pd = devc->pod_data[p]) || !pd->len)
+			continue;
+		pp = &devc->pod_pre[p];
+		if (fabs(pp->xinc - ref->xinc) > ref->xinc * 1e-6)
+			sr_dbg("POD%u: %g s/sample, repeated to %g s/sample.",
+				p + 1, pp->xinc, ref->xinc);
+		for (i = 0; i < n; i++) {
+			t = ((double)i - ref->xref) * ref->xinc + ref->xorigin;
+			/* Small epsilon against rounding at exact sample edges. */
+			j = (int64_t)floor((t - pp->xorigin) / pp->xinc + pp->xref + 1e-6);
+			if (j < 0)
+				j = 0;
+			else if ((uint64_t)j >= pd->len)
+				j = pd->len - 1;
+			samples[i] |= (uint16_t)pd->data[j] << (p * CHANNELS_PER_POD);
+		}
+	}
+
+	return samples;
+}
+
+static int send_logic(const struct sr_dev_inst *sdi, uint16_t *samples,
+		uint64_t start, uint64_t n)
+{
+	struct sr_datafeed_packet packet;
+	struct sr_datafeed_logic logic;
+
+	logic.length = n * sizeof(uint16_t);
+	logic.unitsize = sizeof(uint16_t);
+	logic.data = samples + start;
+	packet.type = SR_DF_LOGIC;
+	packet.payload = &logic;
+
+	return sr_session_send(sdi, &packet);
+}
+
+/*
+ * Send the frame's data: with a trigger marker, first every channel's
+ * samples before the trigger, then the trigger, then the rest. Output
+ * modules such as CSV expect one equally long packet per channel in turn.
+ */
+static int send_frame(const struct sr_dev_inst *sdi)
+{
+	struct dev_context *devc;
+	const struct wav_source *src;
+	const GByteArray *block;
+	uint16_t *logic;
+	uint64_t n, at, start, len, cn;
+	unsigned int i, p, part;
+	int ret;
+
+	devc = sdi->priv;
+	n = devc->ref_points;
+	at = devc->trigger_pending ? MIN(devc->trigger_at, n) : n;
+
+	logic = NULL;
+	for (p = 0; p < NUM_PODS; p++) {
+		if (devc->pod_data[p]) {
+			logic = build_logic(sdi);
+			break;
+		}
+	}
+
+	ret = SR_OK;
+	for (part = 0; part < 2 && ret == SR_OK; part++) {
+		start = part ? at : 0;
+		len = part ? n - at : at;
+		if (part && devc->trigger_pending)
+			ret = std_session_send_df_trigger(sdi);
+		if (!len)
+			continue;
+		for (i = 0; i < devc->num_sources && ret == SR_OK; i++) {
+			src = &devc->sources[i];
+			if (src->is_pod || !(block = devc->analog_data[src->index]))
+				continue;
+			/* All analog records have the frame's length; be safe. */
+			cn = devc->word_format ? block->len / 2 : block->len;
+			if (start >= cn)
+				continue;
+			ret = send_analog(sdi, src->ch, &devc->analog_pre[src->index],
+				block, devc->word_format, start, MIN(len, cn - start));
+		}
+		if (logic && ret == SR_OK)
+			ret = send_logic(sdi, logic, start, len);
+	}
+	devc->trigger_pending = FALSE;
+	g_free(logic);
+
+	return ret;
+}
+
+/*
+ * Record sizes of the acquisition just done. Analog records span the screen
+ * (:TIMebase:RANGe) at :ACQuire:SRATe, up to the memory depth
+ * :ACQuire:POINts (verified on an MSO-X 3014A for all acquisition types).
+ * Pod sizes are asked for again when one of these values changes.
+ */
+static int frame_setup(const struct sr_dev_inst *sdi)
+{
+	struct dev_context *devc;
+	struct sr_scpi_dev_inst *scpi;
+	double range, srate;
+	int acq_points;
+	unsigned int p;
+
+	devc = sdi->priv;
+	scpi = sdi->conn;
+
+	if (sr_scpi_get_int(scpi, ":ACQuire:POINts?", &acq_points) != SR_OK ||
+			sr_scpi_get_double(scpi, ":TIMebase:RANGe?", &range) != SR_OK ||
+			sr_scpi_get_double(scpi, ":ACQuire:SRATe?", &srate) != SR_OK)
+		return SR_ERR;
+
+	if ((uint64_t)acq_points != devc->acq_points || range != devc->range ||
+			srate != devc->srate) {
+		for (p = 0; p < NUM_PODS; p++)
+			devc->pod_points[p] = 0;
+		devc->acq_points = acq_points;
+		devc->range = range;
+		devc->srate = srate;
+		devc->analog_points = MIN((uint64_t)acq_points,
+			(uint64_t)llround(range * srate));
+		if (!devc->analog_points)
+			devc->analog_points = 1;
+		sr_dbg("Record: depth %d, %g s at %g Sa/s -> %" PRIu64
+			" analog points.", acq_points, range, srate,
+			devc->analog_points);
+	}
+
+	return SR_OK;
+}
+
+SR_PRIV void keysight_infiniivision_free_frame(struct dev_context *devc)
+{
+	unsigned int p;
+
+	for (p = 0; p < NUM_PODS; p++) {
+		if (devc->pod_data[p])
+			g_byte_array_free(devc->pod_data[p], TRUE);
+		devc->pod_data[p] = NULL;
+	}
+	for (p = 0; p < MAX_ANALOG_CHANNELS; p++) {
+		if (devc->analog_data[p])
+			g_byte_array_free(devc->analog_data[p], TRUE);
+		devc->analog_data[p] = NULL;
+	}
+}
+
+static int read_source(const struct sr_dev_inst *sdi, const struct wav_source *src,
+		gboolean first)
+{
+	struct dev_context *devc;
+	struct wav_preamble pre;
+	GByteArray *block;
+	uint64_t n;
+	int ret;
+
+	devc = sdi->priv;
+
+	if ((ret = fetch_source(sdi, src, &pre, &block)) != SR_OK)
+		return ret;
+
+	n = !src->is_pod && devc->word_format ? block->len / 2 : block->len;
+	/*
+	 * PEAK data has a min/max pair per point ("first the minimum, followed
+	 * by the maximum"), and pre.points * xinc spans the record: space the
+	 * values evenly over it.
+	 */
+	if (pre.points && n != pre.points) {
+		sr_dbg("%" PRIu64 " values for %" PRIu64 " points, rescaling xinc.",
+			n, pre.points);
+		pre.xinc *= (double)pre.points / n;
+	}
+
+	if (first)
+		begin_frame(sdi, &pre, n);
+
+	if (src->is_pod) {
+		if (!devc->limit_samples || pre.points < devc->limit_samples)
+			devc->pod_points[src->index] = pre.points;
+		/* Kept until all pods are read. */
+		devc->pod_pre[src->index] = pre;
+		devc->pod_data[src->index] = block;
+		return SR_OK;
+	}
+
+	devc->analog_pre[src->index] = pre;
+	devc->analog_data[src->index] = block;
+
+	return SR_OK;
+}
+
+SR_PRIV int keysight_infiniivision_receive_data(int fd, int revents, void *cb_data)
+{
+	struct sr_dev_inst *sdi;
+	struct dev_context *devc;
+	const struct wav_source *src;
+	int64_t now;
+	int cond;
+
+	(void)fd;
+	(void)revents;
+
+	if (!(sdi = cb_data) || !(devc = sdi->priv))
+		return TRUE;
+
+	switch (devc->state) {
+	case ACQ_WAIT_STOP:
+		if (sr_scpi_get_int(sdi->conn, ":OPERegister:CONDition?", &cond) != SR_OK) {
+			sr_err("Failed to read the acquisition state.");
+			sr_dev_acquisition_stop(sdi);
+			return TRUE;
+		}
+		if (cond & OPER_COND_RUN) {
+			/*
+			 * Repeat the force: one sent while the scope is busy
+			 * (e.g. applying a new timebase) can get lost.
+			 */
+			now = g_get_monotonic_time();
+			if (devc->auto_sweep && now - devc->last_force >=
+					AUTO_TRIGGER_TIMEOUT_US) {
+				sr_dbg("No trigger in AUTO sweep, forcing one.");
+				keysight_infiniivision_config_set(sdi, ":TRIGger:FORCe");
+				devc->forced = TRUE;
+				devc->last_force = now;
+			}
+			return TRUE;
+		}
+		sr_dbg("Acquisition done after %" PRId64 " ms%s.",
+			(g_get_monotonic_time() - devc->wait_start) / 1000,
+			devc->forced ? " (forced trigger)" : "");
+		if (frame_setup(sdi) != SR_OK) {
+			sr_err("Failed to read the record size.");
+			sr_dev_acquisition_stop(sdi);
+			return TRUE;
+		}
+		devc->state = ACQ_READ;
+		devc->cur_source = 0;
+		return TRUE;
+
+	case ACQ_READ:
+		/* One source per callback keeps the session responsive. */
+		src = &devc->sources[devc->cur_source];
+		if (read_source(sdi, src, devc->cur_source == 0) != SR_OK) {
+			if (src->is_pod)
+				sr_err("Failed to read POD%u.", src->index + 1);
+			else
+				sr_err("Failed to read CH%u.", src->index + 1);
+			sr_dev_acquisition_stop(sdi);
+			return TRUE;
+		}
+		if (++devc->cur_source < devc->num_sources)
+			return TRUE;
+
+		if (send_frame(sdi) != SR_OK) {
+			sr_err("Failed to send the frame's data.");
+			sr_dev_acquisition_stop(sdi);
+			return TRUE;
+		}
+		keysight_infiniivision_free_frame(devc);
+
+		std_session_send_df_frame_end(sdi);
+		devc->num_frames++;
+		if (devc->limit_frames && devc->num_frames >= devc->limit_frames) {
+			sr_dev_acquisition_stop(sdi);
+			return TRUE;
+		}
+		if (keysight_infiniivision_arm(sdi) != SR_OK)
+			sr_dev_acquisition_stop(sdi);
+		return TRUE;
+
+	case ACQ_IDLE:
+	default:
+		return TRUE;
+	}
+}
