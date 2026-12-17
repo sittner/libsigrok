@@ -124,6 +124,7 @@ static const uint64_t vdivs[][2] = {
 static const char *data_sources[] = {
 	"Live",
 	"Memory",
+	"Segmented",
 };
 
 static const char *coupling_options[] = {
@@ -954,7 +955,7 @@ static int dev_acquisition_start(const struct sr_dev_inst *sdi)
 	struct dev_context *devc;
 	struct sr_scpi_dev_inst *scpi;
 	gboolean pod_used[NUM_PODS];
-	char *sweep;
+	char *sweep, *mode;
 	int type;
 
 	devc = sdi->priv;
@@ -974,6 +975,38 @@ static int dev_acquisition_start(const struct sr_dev_inst *sdi)
 		}
 	} else if (sync_display(sdi, pod_used) != SR_OK) {
 		return SR_ERR;
+	}
+
+	/*
+	 * Segmented memory. "Live" takes the scope out of this mode: its
+	 * :SINGle would acquire all segments for one frame. This comes before
+	 * the acquisition type is read: the scope cannot average in segmented
+	 * mode, so entering it turns AVERage into NORMal and leaving it brings
+	 * AVERage back (measured on an MSO-X 3014A).
+	 */
+	mode = NULL;
+	if (sr_scpi_get_string(scpi, ":ACQuire:MODE?", &mode) != SR_OK)
+		return SR_ERR;
+	devc->segmented = !g_ascii_strncasecmp(mode, "SEGM", 4);
+	g_free(mode);
+	devc->stop_requested = FALSE;
+	if (devc->data_source == DATA_SOURCE_SEGMENTED) {
+		if (devc->limit_frames < 2) {
+			sr_err("Set the frame limit to the number of segments (2 or more).");
+			return SR_ERR_ARG;
+		}
+		if (set_checked(sdi, ":ACQuire:MODE SEGMented") != SR_OK ||
+				set_checked(sdi, ":ACQuire:SEGMented:COUNt %" PRIu64,
+				devc->limit_frames) != SR_OK) {
+			sr_err("The scope did not accept %" PRIu64 " segments.",
+				devc->limit_frames);
+			return SR_ERR;
+		}
+		devc->segmented = TRUE;
+	} else if (devc->data_source == DATA_SOURCE_LIVE && devc->segmented) {
+		if (keysight_infiniivision_config_set(sdi, ":ACQuire:MODE RTIMe") != SR_OK)
+			return SR_ERR;
+		devc->segmented = FALSE;
 	}
 
 	if (acq_type_get(sdi, &type) != SR_OK)
@@ -1036,6 +1069,17 @@ static int dev_acquisition_stop(struct sr_dev_inst *sdi)
 	struct dev_context *devc;
 
 	devc = sdi->priv;
+
+	/*
+	 * Stopped while the segments are acquired: keep the session going to
+	 * read the ones there are. A second stop ends it at once.
+	 */
+	if (devc->data_source == DATA_SOURCE_SEGMENTED &&
+			devc->state == ACQ_WAIT_STOP && !devc->stop_requested) {
+		devc->stop_requested = TRUE;
+		sr_info("Stopped early, reading the segments acquired so far.");
+		return keysight_infiniivision_config_set(sdi, ":STOP");
+	}
 
 	/* Cancel a :SINGle waiting for its trigger, or an averaging :RUN. */
 	if (devc->state == ACQ_WAIT_STOP || devc->state == ACQ_AVERAGING)

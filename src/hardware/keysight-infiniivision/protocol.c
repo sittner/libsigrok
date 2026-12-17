@@ -56,6 +56,20 @@
  * are read. This is the way to use trigger types the driver has no keys
  * for: set them up and acquire on the front panel, then read the result.
  *
+ * Data source "Segmented" uses the segmented memory (option SGM):
+ * :ACQuire:MODE SEGMented, :ACQuire:SEGMented:COUNt <limit_frames>, one
+ * :SINGle for all segments, then per segment :ACQuire:SEGMented:INDex and a
+ * frame as above. "Memory" reads all segments too when the scope is in this
+ * mode. A stop while the segments are acquired sends :STOP and reads the
+ * ones there are. In AUTO sweep no trigger is forced: a forced segment
+ * would mean nothing. Measured on an MSO-X 3014A: at most 500 segments; the
+ * memory is shared among them (4201 analog points each at 500 segments,
+ * pods an eighth of that); the first query after an index change takes
+ * about 65 ms; asking for slightly fewer points than a segment has returns
+ * half of them without an error, so the size is asked for, not computed.
+ * The time between the segments (:WAVeform:SEGMented:TTAG?) has no place in
+ * the data feed and is only logged.
+ *
  * A horizontal setting changed while a frame is read (by this driver or on
  * the front panel) makes the scope re-window the stopped record: sizes no longer
  * match the preamble, or there is no data at all. Such a frame is dropped
@@ -595,7 +609,7 @@ static int frame_setup(const struct sr_dev_inst *sdi)
 		devc->acq_points = acq_points;
 		devc->range = range;
 		devc->srate = srate;
-		if (devc->averaging) {
+		if (devc->averaging || devc->segmented) {
 			devc->analog_points = 0;
 		} else {
 			devc->analog_points = MIN((uint64_t)acq_points,
@@ -686,8 +700,9 @@ static int drop_frame(const struct sr_dev_inst *sdi)
 	devc = sdi->priv;
 
 	keysight_infiniivision_free_frame(devc);
-	if (devc->data_source == DATA_SOURCE_MEMORY) {
+	if (devc->data_source != DATA_SOURCE_LIVE) {
 		/* There is no second copy of what the scope holds. */
+		devc->stop_requested = TRUE;
 		sr_err("Failed to read the scope's memory.");
 		sr_dev_acquisition_stop((struct sr_dev_inst *)sdi);
 		return TRUE;
@@ -706,6 +721,19 @@ static int drop_frame(const struct sr_dev_inst *sdi)
 	return TRUE;
 }
 
+/* Make a segment the one the waveform queries read. */
+static int select_segment(const struct sr_dev_inst *sdi, uint64_t segment)
+{
+	struct dev_context *devc;
+
+	devc = sdi->priv;
+	devc->cur_segment = segment;
+	devc->cur_source = 0;
+
+	return keysight_infiniivision_config_set(sdi,
+		":ACQuire:SEGMented:INDex %" PRIu64, segment);
+}
+
 SR_PRIV int keysight_infiniivision_receive_data(int fd, int revents, void *cb_data)
 {
 	struct sr_dev_inst *sdi;
@@ -713,6 +741,7 @@ SR_PRIV int keysight_infiniivision_receive_data(int fd, int revents, void *cb_da
 	const struct wav_source *src;
 	int64_t now;
 	int cond, n;
+	char *tag;
 
 	(void)fd;
 	(void)revents;
@@ -751,6 +780,7 @@ SR_PRIV int keysight_infiniivision_receive_data(int fd, int revents, void *cb_da
 	case ACQ_WAIT_STOP:
 		if (sr_scpi_get_int(sdi->conn, ":OPERegister:CONDition?", &cond) != SR_OK) {
 			sr_err("Failed to read the acquisition state.");
+			devc->stop_requested = TRUE;
 			sr_dev_acquisition_stop(sdi);
 			return TRUE;
 		}
@@ -771,7 +801,7 @@ SR_PRIV int keysight_infiniivision_receive_data(int fd, int revents, void *cb_da
 			 * lost.
 			 */
 			if (!devc->auto_sweep || devc->averaging ||
-					devc->data_source == DATA_SOURCE_MEMORY ||
+					devc->data_source != DATA_SOURCE_LIVE ||
 					!devc->armed ||
 					devc->triggered || now - devc->last_force <
 					AUTO_TRIGGER_TIMEOUT_US)
@@ -796,8 +826,26 @@ SR_PRIV int keysight_infiniivision_receive_data(int fd, int revents, void *cb_da
 			devc->averaging ? " (averaged)" :
 			devc->forced ? " (forced trigger)" : "");
 		g_atomic_int_set(&devc->settings_changed, 0);
+		if (devc->segmented) {
+			/* Answers 0 when a stop came before the first trigger. */
+			if (sr_scpi_get_int(sdi->conn, ":WAVeform:SEGMented:COUNt?",
+					&n) != SR_OK || n <= 0) {
+				sr_warn("The scope holds no segments.");
+				devc->stop_requested = TRUE;
+				sr_dev_acquisition_stop(sdi);
+				return TRUE;
+			}
+			devc->num_segments = n;
+			sr_info("Reading %d segment(s).", n);
+			if (select_segment(sdi, 1) != SR_OK) {
+				devc->stop_requested = TRUE;
+				sr_dev_acquisition_stop(sdi);
+				return TRUE;
+			}
+		}
 		if (frame_setup(sdi) != SR_OK) {
 			sr_err("Failed to read the record size.");
+			devc->stop_requested = TRUE;
 			sr_dev_acquisition_stop(sdi);
 			return TRUE;
 		}
@@ -814,6 +862,7 @@ SR_PRIV int keysight_infiniivision_receive_data(int fd, int revents, void *cb_da
 			else
 				sr_err("Failed to read CH%u.", src->index + 1);
 			if (++devc->bad_frames >= MAX_BAD_FRAMES) {
+				devc->stop_requested = TRUE;
 				sr_dev_acquisition_stop(sdi);
 				return TRUE;
 			}
@@ -826,17 +875,36 @@ SR_PRIV int keysight_infiniivision_receive_data(int fd, int revents, void *cb_da
 		if (g_atomic_int_get(&devc->settings_changed) & HORIZ_CHANGED)
 			return drop_frame(sdi);
 
+		if (devc->segmented) {
+			tag = NULL;
+			if (sr_scpi_get_string(sdi->conn, ":WAVeform:SEGMented:TTAG?",
+					&tag) == SR_OK)
+				sr_info("Segment %" PRIu64 " of %" PRIu64 ": %s s after "
+					"the first.", devc->cur_segment,
+					devc->num_segments, tag);
+			g_free(tag);
+		}
+
 		if (send_frame(sdi) != SR_OK) {
 			sr_err("Failed to send the frame's data.");
+			devc->stop_requested = TRUE;
 			sr_dev_acquisition_stop(sdi);
 			return TRUE;
 		}
 		keysight_infiniivision_free_frame(devc);
 
 		devc->num_frames++;
-		if (devc->data_source == DATA_SOURCE_MEMORY ||
+		if (devc->segmented && devc->cur_segment < devc->num_segments) {
+			if (select_segment(sdi, devc->cur_segment + 1) != SR_OK) {
+				devc->stop_requested = TRUE;
+				sr_dev_acquisition_stop(sdi);
+			}
+			return TRUE;
+		}
+		if (devc->data_source != DATA_SOURCE_LIVE ||
 				(devc->limit_frames &&
 				devc->num_frames >= devc->limit_frames)) {
+			devc->stop_requested = TRUE;
 			sr_dev_acquisition_stop(sdi);
 			return TRUE;
 		}

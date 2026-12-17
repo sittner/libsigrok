@@ -76,6 +76,7 @@ struct keysight_model {
 enum data_source {
 	DATA_SOURCE_LIVE,	/* acquire a new frame, then read it */
 	DATA_SOURCE_MEMORY,	/* read the acquisition the scope holds */
+	DATA_SOURCE_SEGMENTED,	/* acquire limit_frames segments, then read them */
 };
 
 enum acq_state {
@@ -143,6 +144,11 @@ struct dev_context {
 	GByteArray *analog_data[MAX_ANALOG_CHANNELS];
 	struct wav_preamble analog_pre[MAX_ANALOG_CHANNELS];
 	uint64_t num_frames;
+	/* Segmented memory: each segment is sent as a frame. */
+	gboolean segmented;
+	uint64_t num_segments;	/* :WAVeform:SEGMented:COUNt? */
+	uint64_t cur_segment;	/* 1-based :ACQuire:SEGMented:INDex */
+	gboolean stop_requested;	/* stopped early: read what there is */
 	/*
 	 * Set (atomically) by the settings sent to the scope: SETTING_CHANGED
 	 * restarts the scope's average, HORIZ_CHANGED also makes the scope
