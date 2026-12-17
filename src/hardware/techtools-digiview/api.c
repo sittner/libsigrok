@@ -70,6 +70,7 @@ static GSList *scan(struct sr_dev_driver *di, GSList *options)
 	struct sr_usb_dev_inst *usb;
 	struct libusb_device_descriptor des;
 	libusb_device **devlist;
+	ssize_t num_devs;
 	GSList *devices, *conn_devices, *l;
 	const char *conn;
 	char connection_id[64], name[8];
@@ -83,8 +84,14 @@ static GSList *scan(struct sr_dev_driver *di, GSList *options)
 	(void)sr_serial_extract_options(options, &conn, NULL);
 	conn_devices = conn ? sr_usb_find(drvc->sr_ctx->libusb_ctx, conn) : NULL;
 
-	libusb_get_device_list(drvc->sr_ctx->libusb_ctx, &devlist);
-	for (i = 0; devlist[i]; i++) {
+	devlist = NULL;
+	num_devs = libusb_get_device_list(drvc->sr_ctx->libusb_ctx, &devlist);
+	if (num_devs < 0) {
+		sr_err("Failed to list the USB devices: %s.",
+			libusb_error_name(num_devs));
+		num_devs = 0;
+	}
+	for (i = 0; i < num_devs; i++) {
 		bus = libusb_get_bus_number(devlist[i]);
 		addr = libusb_get_device_address(devlist[i]);
 		if (conn) {
@@ -97,7 +104,8 @@ static GSList *scan(struct sr_dev_driver *di, GSList *options)
 				continue;
 		}
 
-		libusb_get_device_descriptor(devlist[i], &des);
+		if (libusb_get_device_descriptor(devlist[i], &des) < 0)
+			continue;
 		if (des.idVendor != DV1_USB_VID || des.idProduct != DV1_USB_PID)
 			continue;
 		if (usb_get_port_path(devlist[i], connection_id,
@@ -126,7 +134,8 @@ static GSList *scan(struct sr_dev_driver *di, GSList *options)
 		}
 		devices = g_slist_append(devices, sdi);
 	}
-	libusb_free_device_list(devlist, 1);
+	if (devlist)
+		libusb_free_device_list(devlist, 1);
 	g_slist_free_full(conn_devices, (GDestroyNotify)sr_usb_dev_inst_free);
 
 	return std_scan_complete(di, devices);
@@ -136,6 +145,7 @@ static int dev_open(struct sr_dev_inst *sdi)
 {
 	struct dev_context *devc;
 	struct sr_usb_dev_inst *usb;
+	char devnode[32];
 	int ret;
 
 	devc = sdi->priv;
@@ -146,7 +156,8 @@ static int dev_open(struct sr_dev_inst *sdi)
 		return SR_ERR;
 	}
 
-	ret = ftdi_usb_open_bus_addr(devc->ftdic, usb->bus, usb->address);
+	g_snprintf(devnode, sizeof(devnode), "d:%u/%u", usb->bus, usb->address);
+	ret = ftdi_usb_open_string(devc->ftdic, devnode);
 	if (ret < 0) {
 		sr_err("Failed to open device (%d): %s.", ret,
 			ftdi_get_error_string(devc->ftdic));
@@ -180,6 +191,22 @@ err:
 	return SR_ERR;
 }
 
+/* Remove the session source and close the datafeed. */
+static void acquisition_end(struct sr_dev_inst *sdi)
+{
+	struct dev_context *devc;
+
+	devc = sdi->priv;
+	sr_session_source_remove(sdi->session, -1);
+	if (devc->in_frame) {
+		std_session_send_df_frame_end(sdi);
+		devc->in_frame = FALSE;
+	}
+	std_session_send_df_end(sdi);
+	dv1_send_free(devc);
+	devc->state = DV1_ACQ_IDLE;
+}
+
 static int dev_close(struct sr_dev_inst *sdi)
 {
 	struct dev_context *devc;
@@ -187,6 +214,10 @@ static int dev_close(struct sr_dev_inst *sdi)
 	devc = sdi->priv;
 	if (!devc->ftdic)
 		return SR_ERR_BUG;
+
+	/* Closed while an acquisition (or its deferred stop) is still running. */
+	if (devc->state != DV1_ACQ_IDLE)
+		acquisition_end(sdi);
 
 	(void)dv1_abort(devc);
 	ftdi_usb_close(devc->ftdic);
@@ -259,7 +290,11 @@ static int config_set(uint32_t key, GVariant *data,
 		devc->limit_samples = g_variant_get_uint64(data);
 		break;
 	case SR_CONF_LIMIT_MSEC:
-		/* Max. time to wait for the trigger, then halt and upload. */
+		/*
+		 * Max. duration of the acquisition: when it is over, the
+		 * capture is halted (triggered or not) and what was recorded
+		 * so far is sent. This also ends a series of frames.
+		 */
 		devc->limit_msec = g_variant_get_uint64(data);
 		break;
 	case SR_CONF_LIMIT_FRAMES:
@@ -313,11 +348,12 @@ static int dev_acquisition_start(const struct sr_dev_inst *sdi)
 
 	devc->stop_requested = FALSE;
 	devc->num_frames = 0;
+	devc->in_frame = FALSE;
 	if ((ret = dv1_arm(sdi)) != SR_OK)
 		return ret;
 
 	std_session_send_df_header(sdi);
-	sr_session_source_add(sdi->session, -1, 0, DV1_POLL_INTERVAL_MS,
+	sr_session_source_add(sdi->session, -1, 0, DV1_TICK_MS,
 		dv1_receive_data, (void *)sdi);
 
 	return SR_OK;
@@ -329,17 +365,20 @@ static int dev_acquisition_stop(struct sr_dev_inst *sdi)
 
 	devc = sdi->priv;
 
-	/* Still capturing: halt and upload what's there, then finish. */
-	if (devc->state == DV1_ACQ_WAIT || devc->state == DV1_ACQ_UPLOAD) {
+	/*
+	 * Still capturing: halt and upload what's there, then finish.
+	 * While sending, the rest of the samples is dropped.
+	 */
+	if (devc->state == DV1_ACQ_WAIT || devc->state == DV1_ACQ_UPLOAD ||
+			devc->state == DV1_ACQ_SEND) {
+		if (devc->state == DV1_ACQ_SEND)
+			devc->send.abort = TRUE;
 		devc->stop_requested = TRUE;
 		return SR_OK;
 	}
 
-	if (devc->state != DV1_ACQ_IDLE) {
-		sr_session_source_remove(sdi->session, -1);
-		std_session_send_df_end(sdi);
-		devc->state = DV1_ACQ_IDLE;
-	}
+	if (devc->state != DV1_ACQ_IDLE)
+		acquisition_end(sdi);
 
 	return SR_OK;
 }

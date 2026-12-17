@@ -164,6 +164,10 @@ static int dv1_poll(struct dev_context *devc, struct dv1_status *st)
  * Per channel the hardware has: a pattern bit with a don't-care bit, a
  * falling edge bit (reg 0x83) and a rising edge bit (reg 0x84); both edge
  * bits on one channel trigger on either edge.
+ * When edges and levels are combined, the hardware checks the levels on the
+ * record before the edge (verified on hardware). This only differs from the
+ * usual "levels at the edge sample" for a level channel that changes in the
+ * same 10 ns tick as the edge.
  * No trigger means "pattern-only, every channel don't-care", which fires
  * immediately.
  *
@@ -280,6 +284,7 @@ SR_PRIV int dv1_arm(const struct sr_dev_inst *sdi)
 	if ((ret = dv1_start(devc)) != SR_OK)
 		return ret;
 	devc->acq_start = g_get_monotonic_time();
+	devc->next_poll = 0;
 	devc->state = DV1_ACQ_WAIT;
 
 	return SR_OK;
@@ -304,38 +309,31 @@ static int dv1_upload_start(struct dev_context *devc)
 	return SR_OK;
 }
 
-struct sample_writer {
-	const struct sr_dev_inst *sdi;
-	uint8_t *buf;
-	size_t fill;		/* samples in buf */
-};
+SR_PRIV void dv1_send_free(struct dev_context *devc)
+{
+	struct dv1_send *sn;
 
-static void writer_flush(struct sample_writer *w)
+	sn = &devc->send;
+	g_free(sn->ticks);
+	g_free(sn->values);
+	g_free(sn->buf);
+	memset(sn, 0, sizeof(*sn));
+}
+
+static void send_flush(const struct sr_dev_inst *sdi, struct dv1_send *sn)
 {
 	struct sr_datafeed_packet packet;
 	struct sr_datafeed_logic logic;
 
-	if (!w->fill)
+	if (!sn->fill)
 		return;
-	logic.length = w->fill * DV1_UNITSIZE;
+	logic.length = sn->fill * DV1_UNITSIZE;
 	logic.unitsize = DV1_UNITSIZE;
-	logic.data = w->buf;
+	logic.data = sn->buf;
 	packet.type = SR_DF_LOGIC;
 	packet.payload = &logic;
-	sr_session_send(w->sdi, &packet);
-	w->fill = 0;
-}
-
-static void writer_put(struct sample_writer *w, uint32_t value, uint64_t n)
-{
-	uint8_t *p;
-
-	while (n--) {
-		p = w->buf + w->fill * DV1_UNITSIZE;
-		write_u32le(p, value);
-		if (++w->fill == DV1_SEND_CHUNK_SAMPLES)
-			writer_flush(w);
-	}
+	sr_session_send(sdi, &packet);
+	sn->fill = 0;
 }
 
 /* Index of the first sample at or after tick dt (ceil(dt * rate / tickrate)). */
@@ -345,57 +343,60 @@ static uint64_t tick_to_sample(uint64_t dt, uint64_t rate)
 }
 
 /*
- * Decode the uploaded memory and send it as samples.
+ * Decode the uploaded memory and set up its expansion into samples.
  *
  * The valid data is the status.wr records that end just before the ring
  * write pointer (cmd 0x03). The record at the trigger address (+1 for edge
  * triggers) is the trigger record. Records are expanded into samples at the
  * configured samplerate; at 100 MHz this is lossless, below that, pulses
  * shorter than one sample period disappear.
+ *
+ * Returns FALSE if there is nothing to send.
  */
-static void dv1_send_capture(const struct sr_dev_inst *sdi)
+static gboolean dv1_send_prepare(const struct sr_dev_inst *sdi)
 {
 	struct dev_context *devc;
 	struct dv1_status *st;
-	struct sample_writer w;
+	struct dv1_send *sn;
 	const uint8_t *r;
-	uint32_t count, delta, i, k, trig_idx, t, data;
-	uint64_t wraps, t0, rate, s, s_next, total, trig_s, start, end;
-	uint64_t limit, pre, n, lo, hi, lost;
-	uint64_t *ticks;
-	uint32_t *values;
-	gboolean have_trigger, trigger_sent;
+	uint32_t count, delta, i, k, trig_idx, t;
+	uint64_t wraps, t0, rate, limit, pre;
 
 	devc = sdi->priv;
 	st = &devc->status;
+	sn = &devc->send;
 	rate = devc->cur_samplerate;
 
+	dv1_send_free(devc);
 	count = st->wr;
 	if (count < 1 || count > DV1_NUM_RECORDS) {
 		sr_warn("No data captured (status: %u records).", count);
-		return;
+		return FALSE;
 	}
 	delta = (st->addr - st->wr) & DV1_ADDR_MASK;
 
-	/* Ring rotation and timestamp unwrap. */
-	ticks = g_malloc(count * sizeof(uint64_t));
-	values = g_malloc(count * sizeof(uint32_t));
+	/* Ring rotation and timestamp unwrap, times relative to the first record. */
+	sn->count = count;
+	sn->ticks = g_malloc(count * sizeof(uint64_t));
+	sn->values = g_malloc(count * sizeof(uint32_t));
 	wraps = 0;
+	t0 = 0;
 	for (i = 0; i < count; i++) {
 		k = (i + delta) & DV1_ADDR_MASK;
 		r = devc->raw + k * DV1_RECORD_SIZE;
 		t = ((((r[2] & 3) << 16) | (r[1] << 8) | r[0]) - DV1_TIME_OFFSET)
 			& DV1_CHANNEL_MASK;
-		values[i] = (((r[5] & 3) << 16) | (r[4] << 8) | r[3]);
+		sn->values[i] = (((r[5] & 3) << 16) | (r[4] << 8) | r[3]);
 		if (t == 0)
 			wraps++;
-		ticks[i] = (wraps << DV1_ROLLOVER_BITS) | t;
+		if (i == 0)
+			t0 = (wraps << DV1_ROLLOVER_BITS) | t;
+		sn->ticks[i] = ((wraps << DV1_ROLLOVER_BITS) | t) - t0;
 	}
-	t0 = ticks[0];
 
-	have_trigger = st->triggered;
+	sn->have_trigger = st->triggered;
 	trig_idx = 0;
-	if (have_trigger) {
+	if (sn->have_trigger) {
 		trig_idx = (st->trig + (devc->pattern_only ? 0 : 1) - delta)
 			& DV1_ADDR_MASK;
 		if (trig_idx >= count)
@@ -403,64 +404,105 @@ static void dv1_send_capture(const struct sr_dev_inst *sdi)
 	}
 
 	/* Sample window: limit_samples, placed around the trigger. */
-	total = tick_to_sample(ticks[count - 1] - t0, rate) + 1;
-	trig_s = have_trigger ? tick_to_sample(ticks[trig_idx] - t0, rate) : 0;
+	sn->total = tick_to_sample(sn->ticks[count - 1], rate) + 1;
+	sn->trig_s = sn->have_trigger ?
+		tick_to_sample(sn->ticks[trig_idx], rate) : 0;
 	limit = devc->limit_samples ? devc->limit_samples : DV1_DEFAULT_MAX_SAMPLES;
-	start = 0;
-	end = total;
-	if (total > limit) {
-		if (have_trigger) {
-			pre = limit * devc->capture_ratio / 100;
-			start = trig_s > pre ? trig_s - pre : 0;
-			if (start + limit > total)
-				start = total - limit;
+	sn->start = 0;
+	sn->end = sn->total;
+	if (sn->total > limit) {
+		if (sn->have_trigger) {
+			/* Keep the trigger sample itself inside the window. */
+			pre = MIN(limit * devc->capture_ratio / 100, limit - 1);
+			sn->start = sn->trig_s > pre ? sn->trig_s - pre : 0;
+			if (sn->start + limit > sn->total)
+				sn->start = sn->total - limit;
 		}
-		end = start + limit;
+		sn->end = sn->start + limit;
 		if (!devc->limit_samples)
 			sr_warn("Capture spans %" PRIu64 " samples at this "
 				"samplerate, sending %" PRIu64 " (set a sample "
-				"limit or a lower samplerate).", total, limit);
+				"limit or a lower samplerate).", sn->total, limit);
 	}
+	sn->pos = sn->start;
 	sr_dbg("%u records, delta %u, trigger record %d, %" PRIu64
 		" samples, window %" PRIu64 "..%" PRIu64 ".", count, delta,
-		have_trigger ? (int)trig_idx : -1, total, start, end);
+		sn->have_trigger ? (int)trig_idx : -1, sn->total, sn->start,
+		sn->end);
 
-	w.sdi = sdi;
-	w.buf = g_malloc(DV1_SEND_CHUNK_SAMPLES * DV1_UNITSIZE);
-	w.fill = 0;
-	trigger_sent = FALSE;
-	lost = 0;
-	for (i = 0; i < count; i++) {
-		s = tick_to_sample(ticks[i] - t0, rate);
-		s_next = (i + 1 < count) ?
-			tick_to_sample(ticks[i + 1] - t0, rate) : total;
+	sn->buf = g_malloc(DV1_SEND_CHUNK_SAMPLES * DV1_UNITSIZE);
+
+	return TRUE;
+}
+
+/*
+ * Send samples for up to DV1_SLICE_MS, so that the main loop stays
+ * responsive during large expansions. Returns TRUE when the capture is
+ * completely sent.
+ */
+static gboolean dv1_send_step(const struct sr_dev_inst *sdi)
+{
+	struct dev_context *devc;
+	struct dv1_send *sn;
+	uint64_t s, s_next, lo, hi, n;
+	uint32_t data;
+	uint8_t *p;
+	gint64 slice_end;
+
+	devc = sdi->priv;
+	sn = &devc->send;
+	slice_end = g_get_monotonic_time() + DV1_SLICE_MS * 1000;
+
+	while (sn->idx < sn->count && sn->pos < sn->end) {
+		s = tick_to_sample(sn->ticks[sn->idx], devc->cur_samplerate);
+		s_next = (sn->idx + 1 < sn->count) ?
+			tick_to_sample(sn->ticks[sn->idx + 1],
+				devc->cur_samplerate) : sn->total;
 		if (s_next <= s) {
-			lost++;
+			/* Overwritten by the next record within the same sample. */
+			sn->merged++;
+			sn->idx++;
 			continue;
 		}
-		lo = MAX(s, start);
-		hi = MIN(s_next, end);
-		if (lo >= hi)
+		lo = MAX(s, sn->pos);
+		hi = MIN(s_next, sn->end);
+		if (lo >= hi) {
+			sn->idx++;
 			continue;
-		data = values[i] & DV1_CHANNEL_MASK;
-		if (have_trigger && !trigger_sent && trig_s >= lo && trig_s < hi) {
-			writer_put(&w, data, trig_s - lo);
-			writer_flush(&w);
-			std_session_send_df_trigger(sdi);
-			trigger_sent = TRUE;
-			lo = trig_s;
 		}
-		n = hi - lo;
-		writer_put(&w, data, n);
+		if (sn->have_trigger && !sn->trigger_sent) {
+			if (sn->trig_s == lo) {
+				send_flush(sdi, sn);
+				std_session_send_df_trigger(sdi);
+				sn->trigger_sent = TRUE;
+			} else if (sn->trig_s > lo && sn->trig_s < hi) {
+				hi = sn->trig_s;
+			}
+		}
+		n = MIN(hi - lo, DV1_SEND_CHUNK_SAMPLES - sn->fill);
+		data = sn->values[sn->idx] & DV1_CHANNEL_MASK;
+		p = sn->buf + sn->fill * DV1_UNITSIZE;
+		sn->fill += n;
+		sn->pos = lo + n;
+		while (n--) {
+			write_u24le(p, data);
+			p += DV1_UNITSIZE;
+		}
+		if (sn->pos >= MIN(s_next, sn->end))
+			sn->idx++;
+		if (sn->fill == DV1_SEND_CHUNK_SAMPLES) {
+			send_flush(sdi, sn);
+			if (g_get_monotonic_time() > slice_end)
+				return FALSE;
+		}
 	}
-	writer_flush(&w);
-	if (lost)
-		sr_info("%" PRIu64 " pulses shorter than one sample period were "
-			"dropped (use a higher samplerate).", lost);
+	send_flush(sdi, sn);
+	if (sn->merged)
+		sr_info("%" PRIu64 " records were merged into a later one within "
+			"the same sample period (use a higher samplerate to see "
+			"them).", sn->merged);
 
-	g_free(w.buf);
-	g_free(ticks);
-	g_free(values);
+	return TRUE;
 }
 
 static void dv1_finish(const struct sr_dev_inst *sdi)
@@ -476,7 +518,7 @@ SR_PRIV int dv1_receive_data(int fd, int revents, void *cb_data)
 {
 	const struct sr_dev_inst *sdi;
 	struct dev_context *devc;
-	gint64 slice_end;
+	gint64 slice_end, now;
 	int ret, n;
 
 	(void)fd;
@@ -487,6 +529,10 @@ SR_PRIV int dv1_receive_data(int fd, int revents, void *cb_data)
 
 	switch (devc->state) {
 	case DV1_ACQ_WAIT:
+		now = g_get_monotonic_time();
+		if (now < devc->next_poll && !devc->stop_requested)
+			break;
+		devc->next_poll = now + DV1_POLL_INTERVAL_MS * 1000;
 		if (dv1_poll(devc, &devc->status) != SR_OK)
 			goto fail;
 		sr_spew("Status: wr %05x trig %05x addr %05x%s%s.",
@@ -509,8 +555,8 @@ SR_PRIV int dv1_receive_data(int fd, int revents, void *cb_data)
 			goto fail;
 		break;
 	case DV1_ACQ_UPLOAD:
-		/* Read for up to one poll interval, then return to the main loop. */
-		slice_end = g_get_monotonic_time() + DV1_POLL_INTERVAL_MS * 1000;
+		/* Read for up to one slice, then return to the main loop. */
+		slice_end = g_get_monotonic_time() + DV1_SLICE_MS * 1000;
 		while (devc->raw_len < DV1_UPLOAD_SIZE &&
 				g_get_monotonic_time() < slice_end) {
 			n = MIN(DV1_UPLOAD_CHUNK, DV1_UPLOAD_SIZE - devc->raw_len);
@@ -535,11 +581,23 @@ SR_PRIV int dv1_receive_data(int fd, int revents, void *cb_data)
 			break;
 		}
 		sr_dbg("Upload complete.");
-		if (devc->limit_frames)
+		if (devc->limit_frames) {
 			std_session_send_df_frame_begin(sdi);
-		dv1_send_capture(sdi);
-		if (devc->limit_frames)
+			devc->in_frame = TRUE;
+		}
+		devc->state = DV1_ACQ_SEND;
+		if (!dv1_send_prepare(sdi))
+			devc->send.count = 0;
+		break;
+	case DV1_ACQ_SEND:
+		/* A stop drops the samples that are not sent yet. */
+		if (!devc->send.abort && !dv1_send_step(sdi))
+			break;
+		dv1_send_free(devc);
+		if (devc->in_frame) {
 			std_session_send_df_frame_end(sdi);
+			devc->in_frame = FALSE;
+		}
 		devc->num_frames++;
 		/* Repeated captures: re-arm until limit_frames or a stop. */
 		if (devc->num_frames < devc->limit_frames && !devc->stop_requested) {
