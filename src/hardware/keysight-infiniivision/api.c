@@ -142,7 +142,6 @@ static const char *trigger_sources[][2] = {
 	{ "LINE", "LINE" },
 };
 
-/* sigrok name, SCPI name */
 /* Listed name, SCPI name. Setting also takes the first letter (r, f, e). */
 static const char *trigger_slopes[][2] = {
 	{ "rising", "POS" },
@@ -439,32 +438,58 @@ static int drain_errors(const struct sr_dev_inst *sdi)
  * Send a setting and check the scope took it. The error queue is emptied
  * first, so only errors of this command count. Not with *CLS: that also
  * clears the event registers a running acquisition polls.
+ *
+ * The change is flagged under the mutex, after the send: the acquisition
+ * clears the flags and polls the scope's state under the same mutex, so a
+ * flag it sees later belongs to a command sent after that poll.
  */
-static int set_checked(const struct sr_dev_inst *sdi, const char *format, ...)
+static int set_checked_v(const struct sr_dev_inst *sdi, int changed,
+		const char *format, va_list args)
 {
 	struct dev_context *devc;
-	va_list args;
 	int ret;
 
 	devc = sdi->priv;
 	g_mutex_lock(&devc->err_mutex);
 
 	ret = drain_errors(sdi);
-	if (ret == SR_OK) {
-		va_start(args, format);
+	if (ret == SR_OK)
 		ret = sr_scpi_send_variadic(sdi->conn, format, args);
-		va_end(args);
-	}
 	if (ret == SR_OK)
 		ret = keysight_infiniivision_check_errors(sdi);
-	g_atomic_int_or(&devc->settings_changed, SETTING_CHANGED);
+	g_atomic_int_or(&devc->settings_changed, changed);
 
 	g_mutex_unlock(&devc->err_mutex);
 
 	return ret;
 }
 
-static int config_get(uint32_t key, GVariant **data,
+static int set_checked(const struct sr_dev_inst *sdi, const char *format, ...)
+{
+	va_list args;
+	int ret;
+
+	va_start(args, format);
+	ret = set_checked_v(sdi, SETTING_CHANGED, format, args);
+	va_end(args);
+
+	return ret;
+}
+
+/* A horizontal setting: the scope re-windows a stopped record. */
+static int set_checked_horiz(const struct sr_dev_inst *sdi, const char *format, ...)
+{
+	va_list args;
+	int ret;
+
+	va_start(args, format);
+	ret = set_checked_v(sdi, SETTING_CHANGED | HORIZ_CHANGED, format, args);
+	va_end(args);
+
+	return ret;
+}
+
+static int config_get_locked(uint32_t key, GVariant **data,
 	const struct sr_dev_inst *sdi, const struct sr_channel_group *cg)
 {
 	struct dev_context *devc;
@@ -473,8 +498,6 @@ static int config_get(uint32_t key, GVariant **data,
 	double d, ref, range;
 	int idx, ch;
 
-	if (!sdi)
-		return SR_ERR_ARG;
 	devc = sdi->priv;
 	scpi = sdi->conn;
 
@@ -487,7 +510,7 @@ static int config_get(uint32_t key, GVariant **data,
 			*data = g_variant_new_uint64(devc->limit_samples);
 			return SR_OK;
 		case SR_CONF_DATA_SOURCE:
-			*data = g_variant_new_string(data_sources[devc->data_source]);
+			*data = g_variant_new_string(data_sources[devc->cfg_data_source]);
 			return SR_OK;
 		case SR_CONF_NUM_HDIV:
 			*data = g_variant_new_int32(NUM_HDIV);
@@ -562,6 +585,9 @@ static int config_get(uint32_t key, GVariant **data,
 	}
 
 	if ((ch = std_cg_idx(cg, devc->digital_groups, NUM_PODS)) >= 0) {
+		if (key != SR_CONF_LOGIC_THRESHOLD &&
+				key != SR_CONF_LOGIC_THRESHOLD_CUSTOM)
+			return SR_ERR_NA;
 		if (sr_scpi_get_double(scpi, ch ? ":POD2:THReshold?" :
 				":POD1:THReshold?", &d) != SR_OK)
 			return SR_ERR;
@@ -629,6 +655,28 @@ static int config_get(uint32_t key, GVariant **data,
 	}
 }
 
+/*
+ * Queries stay out while the acquisition reads a source: one sent before
+ * the last byte of a data block is read makes the scope drop the rest of
+ * its reply (-410), and its own answer is then misread.
+ */
+static int config_get(uint32_t key, GVariant **data,
+	const struct sr_dev_inst *sdi, const struct sr_channel_group *cg)
+{
+	struct dev_context *devc;
+	int ret;
+
+	if (!sdi)
+		return SR_ERR_ARG;
+	devc = sdi->priv;
+
+	g_mutex_lock(&devc->err_mutex);
+	ret = config_get_locked(key, data, sdi, cg);
+	g_mutex_unlock(&devc->err_mutex);
+
+	return ret;
+}
+
 static int config_set(uint32_t key, GVariant *data,
 	const struct sr_dev_inst *sdi, const struct sr_channel_group *cg)
 {
@@ -652,15 +700,14 @@ static int config_set(uint32_t key, GVariant *data,
 		case SR_CONF_DATA_SOURCE:
 			if ((idx = std_str_idx(data, ARRAY_AND_SIZE(data_sources))) < 0)
 				return SR_ERR_ARG;
-			devc->data_source = idx;
+			devc->cfg_data_source = idx;
 			return SR_OK;
 		case SR_CONF_TIMEBASE:
 			if ((idx = std_u64_tuple_idx(data, ARRAY_AND_SIZE(timebases))) < 0)
 				return SR_ERR_ARG;
 			g_ascii_formatd(buf, sizeof(buf), "%.6g",
 				(double)timebases[idx][0] / timebases[idx][1]);
-			g_atomic_int_or(&devc->settings_changed, HORIZ_CHANGED);
-			return set_checked(sdi, ":TIMebase:SCALe %s", buf);
+			return set_checked_horiz(sdi, ":TIMebase:SCALe %s", buf);
 		case SR_CONF_TRIGGER_SOURCE:
 			idx = trigger_source_idx(devc, g_variant_get_string(data, NULL), 0);
 			if (idx < 0)
@@ -688,11 +735,13 @@ static int config_set(uint32_t key, GVariant *data,
 				sr_err("Invalid horizontal trigger position: %g.", d);
 				return SR_ERR_ARG;
 			}
-			if (timebase_ref(sdi, &ref, &range) != SR_OK)
+			g_mutex_lock(&devc->err_mutex);
+			idx = timebase_ref(sdi, &ref, &range);
+			g_mutex_unlock(&devc->err_mutex);
+			if (idx != SR_OK)
 				return SR_ERR;
 			g_ascii_formatd(buf, sizeof(buf), "%.6g", (ref - d) * range);
-			g_atomic_int_or(&devc->settings_changed, HORIZ_CHANGED);
-			return set_checked(sdi, ":TIMebase:POSition %s", buf);
+			return set_checked_horiz(sdi, ":TIMebase:POSition %s", buf);
 		case SR_CONF_AVERAGING:
 		case SR_CONF_HIGH_RESOLUTION:
 		case SR_CONF_PEAK_DETECTION:
@@ -701,7 +750,10 @@ static int config_set(uint32_t key, GVariant *data,
 				key == SR_CONF_HIGH_RESOLUTION ? ACQ_TYPE_HRES : ACQ_TYPE_PEAK;
 			if (g_variant_get_boolean(data))
 				return set_checked(sdi, ":ACQuire:TYPE %s", acq_types[type]);
-			if (acq_type_get(sdi, &idx) != SR_OK)
+			g_mutex_lock(&devc->err_mutex);
+			ch = acq_type_get(sdi, &idx);
+			g_mutex_unlock(&devc->err_mutex);
+			if (ch != SR_OK)
 				return SR_ERR;
 			if (idx != type)
 				return SR_OK;
@@ -960,6 +1012,8 @@ static int dev_acquisition_start(const struct sr_dev_inst *sdi)
 
 	devc = sdi->priv;
 	scpi = sdi->conn;
+	/* Fixed for the run: the key may be set while it lasts. */
+	devc->data_source = devc->cfg_data_source;
 
 	if (build_sources(sdi, pod_used) != SR_OK) {
 		sr_err("No channels enabled.");
@@ -1000,6 +1054,9 @@ static int dev_acquisition_start(const struct sr_dev_inst *sdi)
 				devc->limit_frames) != SR_OK) {
 			sr_err("The scope did not accept %" PRIu64 " segments.",
 				devc->limit_frames);
+			if (!devc->segmented)
+				keysight_infiniivision_config_set(sdi,
+					":ACQuire:MODE RTIMe");
 			return SR_ERR;
 		}
 		devc->segmented = TRUE;
@@ -1052,6 +1109,12 @@ static int dev_acquisition_start(const struct sr_dev_inst *sdi)
 		if (keysight_infiniivision_config_set(sdi, ":STOP") != SR_OK)
 			return SR_ERR;
 		devc->state = ACQ_WAIT_STOP;
+		/*
+		 * Always mark time 0 of the record. In AUTO sweep it may be an
+		 * auto trigger, which :TER? cannot tell from a real one. Unlike
+		 * averaging, the marker is kept: this source is for triggers
+		 * set up on the scope, and segments are never auto triggered.
+		 */
 		devc->forced = FALSE;
 		devc->wait_start = g_get_monotonic_time();
 	} else if (keysight_infiniivision_arm(sdi) != SR_OK) {

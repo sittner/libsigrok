@@ -110,9 +110,10 @@ struct wav_source {
 struct dev_context {
 	struct keysight_model model;
 	/*
-	 * The scope has one error queue for all traffic. A checked setting
-	 * (GUI thread) and the acquisition's clamped :WAVeform:POINts request
-	 * (session thread) both clear and read it, so they must not overlap.
+	 * The scope has one error queue for all traffic, and a source read
+	 * (size, preamble, data block) must not be interleaved with other
+	 * commands. Held by checked settings and queries (GUI thread) and by
+	 * the acquisition's source reads and stop polls (session thread).
 	 */
 	GMutex err_mutex;
 	struct sr_channel_group **analog_groups;
@@ -121,7 +122,8 @@ struct dev_context {
 	/* Acquisition settings */
 	uint64_t limit_frames;
 	uint64_t limit_samples;	/* 0: all points of the record */
-	enum data_source data_source;
+	enum data_source cfg_data_source;	/* SR_CONF_DATA_SOURCE */
+	enum data_source data_source;	/* the running acquisition's */
 
 	/* Acquisition state */
 	enum acq_state state;
@@ -164,7 +166,6 @@ struct dev_context {
 	uint64_t avg_done;	/* acquisitions counted so far */
 	const char *points_mode;	/* :WAVeform:POINts:MODE for this run */
 	gboolean armed;		/* Wait Trig seen since :SINGle */
-	int64_t armed_at;
 	gboolean triggered;	/* :TER? reported a trigger */
 	gboolean forced;	/* no trigger marker: not (surely) a real trigger */
 	/* Trigger marker at sample trigger_at (time 0 of the records). */

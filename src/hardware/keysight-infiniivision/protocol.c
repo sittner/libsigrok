@@ -218,11 +218,6 @@ static void finish_block_read(struct sr_scpi_dev_inst *scpi)
 }
 
 /*
- * Select a source and fetch its preamble and data block. Right after an
- * acquisition, :WAVeform:PREamble? may answer a bare "+0" before the record
- * is ready (seen with pods), so it is retried briefly.
- */
-/*
  * No query reports the size of a pod's record or of an averaged analog
  * record. In points mode MAXimum,
  * ":WAVeform:POINts MAX" selects all points there are, and requesting that
@@ -256,6 +251,11 @@ static int source_record_size(const struct sr_dev_inst *sdi, const char *name,
 	return SR_OK;
 }
 
+/*
+ * Select a source and fetch its preamble and data block. Right after an
+ * acquisition, :WAVeform:PREamble? may answer a bare "+0" before the record
+ * is ready (seen with pods), so it is retried briefly.
+ */
 static int fetch_source_locked(const struct sr_dev_inst *sdi,
 		const struct wav_source *src, struct wav_preamble *pre,
 		GByteArray **block)
@@ -778,7 +778,17 @@ SR_PRIV int keysight_infiniivision_receive_data(int fd, int revents, void *cb_da
 		return TRUE;
 
 	case ACQ_WAIT_STOP:
-		if (sr_scpi_get_int(sdi->conn, ":OPERegister:CONDition?", &cond) != SR_OK) {
+		/*
+		 * Flags and state under the mutex of the checked sets: a set
+		 * is then wholly before this poll (the sizes read below are
+		 * the new ones) or wholly after it (its flag stays, and a
+		 * horizontal change drops the frame).
+		 */
+		g_mutex_lock(&devc->err_mutex);
+		g_atomic_int_set(&devc->settings_changed, 0);
+		n = sr_scpi_get_int(sdi->conn, ":OPERegister:CONDition?", &cond);
+		g_mutex_unlock(&devc->err_mutex);
+		if (n != SR_OK) {
 			sr_err("Failed to read the acquisition state.");
 			devc->stop_requested = TRUE;
 			sr_dev_acquisition_stop(sdi);
@@ -788,7 +798,6 @@ SR_PRIV int keysight_infiniivision_receive_data(int fd, int revents, void *cb_da
 			now = g_get_monotonic_time();
 			if ((cond & OPER_COND_WAIT_TRIG) && !devc->armed) {
 				devc->armed = TRUE;
-				devc->armed_at = now;
 				devc->last_force = now;
 			}
 			/*
@@ -825,7 +834,6 @@ SR_PRIV int keysight_infiniivision_receive_data(int fd, int revents, void *cb_da
 			(g_get_monotonic_time() - devc->wait_start) / 1000,
 			devc->averaging ? " (averaged)" :
 			devc->forced ? " (forced trigger)" : "");
-		g_atomic_int_set(&devc->settings_changed, 0);
 		if (devc->segmented) {
 			/* Answers 0 when a stop came before the first trigger. */
 			if (sr_scpi_get_int(sdi->conn, ":WAVeform:SEGMented:COUNt?",
