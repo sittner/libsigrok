@@ -1070,6 +1070,7 @@ static int dev_acquisition_start(const struct sr_dev_inst *sdi)
 		return SR_ERR;
 	devc->word_format = type == ACQ_TYPE_AVERAGE || type == ACQ_TYPE_HRES;
 	devc->averaging = type == ACQ_TYPE_AVERAGE;
+	devc->peak = type == ACQ_TYPE_PEAK;
 
 	/*
 	 * PEAK has no raw record per the programmer's guide, so it uses

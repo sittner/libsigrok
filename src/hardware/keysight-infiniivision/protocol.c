@@ -263,7 +263,7 @@ static int fetch_source_locked(const struct sr_dev_inst *sdi,
 	struct dev_context *devc;
 	struct sr_scpi_dev_inst *scpi;
 	char name[8], *buf;
-	uint64_t want;
+	uint64_t want, limit;
 	int64_t t;
 	int i, ret;
 
@@ -294,7 +294,9 @@ static int fetch_source_locked(const struct sr_dev_inst *sdi,
 	}
 	/*
 	 * Ask for exactly the record (or limit_samples): more is clamped but
-	 * shows "Data out of range" on the scope.
+	 * shows "Data out of range" on the scope. The scope returns at most
+	 * the points asked for, often a few less (1000 -> 993), and in PEAK
+	 * two values per analog point (measured on an MSO-X 3014A).
 	 */
 	if (src->is_pod && !devc->pod_points[src->index] &&
 			source_record_size(sdi, name, &devc->pod_points[src->index]) != SR_OK)
@@ -303,8 +305,11 @@ static int fetch_source_locked(const struct sr_dev_inst *sdi,
 			source_record_size(sdi, name, &devc->analog_points) != SR_OK)
 		return SR_ERR;
 	want = src->is_pod ? devc->pod_points[src->index] : devc->analog_points;
-	if (devc->limit_samples && devc->limit_samples < want)
-		want = devc->limit_samples;
+	limit = devc->limit_samples;
+	if (limit && !src->is_pod && devc->peak)
+		limit = MAX(limit / 2, 1);
+	if (limit && limit < want)
+		want = limit;
 	ret = keysight_infiniivision_config_set(sdi, ":WAVeform:POINts %" PRIu64, want);
 	if (ret != SR_OK)
 		return SR_ERR;

@@ -160,6 +160,7 @@ struct dev_context {
 	unsigned int bad_frames;	/* consecutive frames that failed to read */
 	uint64_t samplerate;	/* last one sent as SR_DF_META */
 	gboolean auto_sweep;
+	gboolean peak;		/* PEAK: two values (min, max) per point */
 	gboolean word_format;	/* AVERage/HRESolution: 16-bit analog data */
 	gboolean averaging;	/* AVERage: :RUN, count, :STOP, see protocol.c */
 	uint64_t avg_count;	/* :ACQuire:COUNt */
